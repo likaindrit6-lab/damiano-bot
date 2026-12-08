@@ -1,45 +1,29 @@
 import os,time,requests,threading,json,fcntl
 from flask import Flask
-from datetime import datetime,timezone,timedelta,date
+from datetime import datetime,timezone,timedelta
 from zoneinfo import ZoneInfo
-from urllib.parse import quote
 BOT=os.getenv("BOT_TOKEN")
 CHAT=os.getenv("CHAT_ID")
 KEY=os.getenv("API_FOOTBALL_KEY")
-ITALY=timezone(timedelta(hours=2))
+ODDS_KEY=os.getenv("ODDS_API_KEY")
 ROME=ZoneInfo("Europe/Rome")
 is_paused=False
 last_id=0
+seen=set()
 av_g={}
 av_s=set()
 av_s_first=set()
 av_sfiga_score={}
 av_sfiga_sent=set()
-seen=set()
-TOP={
-"Italy":135,"England":39,"Spain":140,"Germany":78,
-"France":61,"Netherlands":88,"Portugal":94,"Belgium":144,
-"Turkey":203,"Scotland":179,"Austria":218,"Switzerland":207,
-"Denmark":106,"Sweden":113,"Norway":103,"Poland":107,
-"Czech Republic":345,"Croatia":210,"Serbia":286,"Greece":197,
-"Romania":283,"Bulgaria":172,"Hungary":271,"Slovakia":332,
-"Slovenia":373,"Ireland":344,"Wales":110,"Finland":244,
-"Iceland":164,"Cyprus":318,"Malta":389,"Luxembourg":261,
-"Belarus":116,"Russia":235
-}
-def is_youth(n):
- b=n.lower()
- for x in ["u19","u21","u23","u17","women","youth","reserve"]:
-  if x in b:
-   return True
- return False
+av_sts={}
+_stats_cache={}
+TAST={"keyboard":[[{"text":"QUOTA 1.80 SICURA 90%"},{"text":"BASKET 80%+"}],[{"text":"STATUS"},{"text":"ACCENDI"},{"text":"SPEGNI"}],[{"text":"CHIUDI MENU"}]],"resize_keyboard":True}
+TAST_C={"remove_keyboard":True}
 app=Flask(__name__)
 @app.route("/")
 def home():
- return "BOT V55 BETANO LIVE DIRECT",200
-TAST=json.dumps({"keyboard":[["OVER 1.5 90% NAZIONI"],["BOLLA EUROPA 33 NAZIONI"],["DOPPIA ALTA %"],["GIALLI 65%"],["CALCIO D'ANGOLO +6"],["BAD BUILDER 1.82 WORLDWIDE"],["BASKET HANDICAP 12+"],["STATUS"],["ACCENDI","SPEGNI"],["CHIUDI MENU"]],"resize_keyboard":True})
-TAST_C=json.dumps({"keyboard":[["APRI MENU"]],"resize_keyboard":True})
-def tg(m,cid=None,keys=False,chiusa=False):
+ return "BOT V56 SLIM",200
+def tg(m,cid=None,keys=False,chiudi=False):
  try:
   cid=cid or CHAT
   if not cid or not BOT:
@@ -47,10 +31,7 @@ def tg(m,cid=None,keys=False,chiusa=False):
   base="https://api.telegram.org/bot"+BOT
   pay={"chat_id":cid,"text":m,"parse_mode":"HTML"}
   if keys:
-   if chiusa:
-    pay["reply_markup"]=json.loads(TAST_C)
-   else:
-    pay["reply_markup"]=json.loads(TAST)
+   pay["reply_markup"]=json.dumps(TAST_C if chiudi else TAST)
   requests.post(base+"/sendMessage",json=pay,timeout=20)
  except Exception as e:
   print(e)
@@ -62,33 +43,39 @@ def api(url):
   return r.json().get("response",[])
  except:
   return []
-# NUOVO BOOKMAKER DIRETTO - SOSTITUISCE BET365
-BETANO_BASE="https://www.betano.it/search/?q="
-def tg_inline(m,rows,cid=None):
+def odds_api(url):
  try:
-  cid=cid or CHAT
-  if not cid or not BOT:
-   return
-  requests.post("https://api.telegram.org/bot"+BOT+"/sendMessage",json={"chat_id":cid,"text":m,"parse_mode":"HTML","reply_markup":{"inline_keyboard":rows}},timeout=20)
- except Exception as e:
-  print(e)
-def match_buttons(home,away):
- q=quote(f"{home} {away}")
- link=BETANO_BASE+q
- return [{"text":"🔴 APRI LIVE SU BETANO","url":link},{"text":"💰 DC + Multigol 1-5","url":link}]
-def get_sot(fid):
- st=api(f"https://v3.football.api-sports.io/fixtures/statistics?fixture={fid}")
- if st=="LIMIT" or not st or len(st)<2:
-  return None
- sot=0
- for s in st:
-  for x in s.get("statistics",[]):
-   if "Shots on Goal" in (x.get("type") or ""):
-    try:
-     sot+=int(str(x.get("value") or 0))
-    except:
-     pass
- return sot
+  r=requests.get(url,timeout=20)
+  if r.status_code==429:
+   return []
+  data=r.json()
+  if isinstance(data,str):
+   try:
+    data=json.loads(data)
+   except:
+    return []
+  if isinstance(data,list):
+   return data
+  return []
+ except:
+  return []
+def cache_get(k):
+ v=_stats_cache.get(k)
+ if v and time.time()-v[0]<1800:
+  return v[1]
+ return None
+def cache_set(k,val):
+ _stats_cache[k]=(time.time(),val)
+def cache_cleaner():
+ while True:
+  time.sleep(3600)
+  try:
+   now=time.time()
+   for k in list(_stats_cache):
+    if now-_stats_cache[k][0]>1800:
+     del _stats_cache[k]
+  except:
+   pass
 def get_sfigata(fid):
  try:
   u="https://v3.football.api-sports.io/odds?fixture="+str(fid)
@@ -113,547 +100,351 @@ def get_sfigata(fid):
   return None
  except:
   return None
-def get_over_odd(fid):
- try:
-  u="https://v3.football.api-sports.io/odds?fixture="+str(fid)
-  data=api(u)
-  if not data or data=="LIMIT":
-   return None
-  for book in data[0].get("bookmakers",[])[:3]:
-   for bet in book.get("bets",[]):
-    if "Over/Under" in bet.get("name",""):
-     for v in bet.get("values",[]):
-      if "Over 1.5" in v.get("value",""):
-       try:
-        return float(v.get("odd"))
-       except:
-        pass
- except:
-  pass
- return None
-def get_last10(team_id):
- try:
-  u=f"https://v3.football.api-sports.io/fixtures?team={team_id}&last=10&status=FT"
-  data=api(u)
-  if not data or data=="LIMIT":
-   return "LIMIT"
-  tot=len(data)
-  if tot<5:
-   return None
-  c15=0
-  for f in data:
-   gh=f.get("goals",{}).get("home") or 0
-   ga=f.get("goals",{}).get("away") or 0
-   if gh+ga>=2:
-    c15+=1
-  return c15/tot*100
- except:
-  return None
-def get_best90(hid,aid):
- try:
-  s1=get_last10(hid)
-  if s1=="LIMIT":
-   return "LIMIT"
-  time.sleep(0.4)
-  s2=get_last10(aid)
-  if s2=="LIMIT":
-   return "LIMIT"
-  if s1 is None or s2 is None:
-   return None
-  if s1>=80 and s2>=80:
-   return (s1+s2)/2
-  return None
- except:
-  return None
-def get_corner_avg_team(team_id):
- try:
-  u=f"https://v3.football.api-sports.io/fixtures?team={team_id}&last=10&status=FT"
-  data=api(u)
-  if data=="LIMIT":
-   return "LIMIT"
-  if not data or len(data)<3:
-   return None
-  tot=0
-  cnt=0
-  for fx in data[:10]:
-   fid=fx.get("fixture",{}).get("id")
-   st=api(f"https://v3.football.api-sports.io/fixtures/statistics?fixture={fid}")
-   if st=="LIMIT":
-    return "LIMIT"
-   if not st:
-    continue
-   c=0
-   for ts in st:
-    for x in ts.get("statistics",[]):
-     if "corner" in (x.get("type") or "").lower():
-      try:
-       c+=int(str(x.get("value") or 0))
-      except:
-       pass
-   if c>0:
-    tot+=c
-    cnt+=1
-   time.sleep(0.25)
-  if cnt<3:
-   return None
-  return tot/cnt
- except:
-  return None
-def run_corner_over65(cid=None):
- try:
-  tg("OVER 6.5 ANGOLI - PRE MATCH - STATS 10 PARTITE - Analizzo 3 min...",cid,True)
-  today=datetime.now(ROME).strftime("%Y-%m-%d")
-  data=api(f"https://v3.football.api-sports.io/fixtures?date={today}") or []
-  now_dt=datetime.now(ROME)
-  sel=[]
-  chk=0
-  for fx in data:
-   lg=fx.get("league",{})
-   co=lg.get("country")
-   if co not in TOP:
-    continue
-   if lg.get("id")!=TOP.get(co):
-    continue
-   if is_youth(lg.get("name","")):
-    continue
-   if fx.get("fixture",{}).get("status",{}).get("short")!="NS":
-    continue
-   try:
-    fd=fx.get("fixture",{}).get("date","").replace("Z","+00:00")
-    fdt=datetime.fromisoformat(fd).astimezone(ROME)
-   except:
-    continue
-   if fdt<now_dt:
-    continue
-   chk+=1
-   if chk>12:
-    break
-   tm=fx.get("teams",{})
-   hid=tm.get("home",{}).get("id")
-   aid=tm.get("away",{}).get("id")
-   c1=get_corner_avg_team(hid)
-   if c1=="LIMIT":
-    time.sleep(60)
-    c1=get_corner_avg_team(hid)
-   if c1 is None:
-    continue
-   time.sleep(0.4)
-   c2=get_corner_avg_team(aid)
-   if c2=="LIMIT":
-    time.sleep(60)
-    c2=get_corner_avg_team(aid)
-   if c2 is None:
-    continue
-   avg=(c1+c2)/2
-   if avg>=6.5:
-    ora=fdt.strftime("%H:%M")
-    hn=tm.get("home",{}).get("name")
-    an=tm.get("away",{}).get("name")
-    sel.append((avg,f"{ora} [{co}] {hn} vs {an} -> Media {avg:.1f} - OVER 6.5"))
-  if sel:
-   sel.sort(key=lambda x: x[0], reverse=True)
-   out=f"OVER 6.5 ANGOLI PRE MATCH - {len(sel)} partite OGGI (su {chk})\n\n"
-   for i,(a,m) in enumerate(sel,1):
-    out+=f"{i}. {m}\n"
-   tg(out,cid,True)
-  else:
-   tg(f"0 partite con media Over 6.5 oggi. Analizzate {chk}",cid,True)
- except Exception as e:
-  tg(f"Errore Corner Over 6.5: {e}",cid,True)
-def run_over90(cid=None):
- try:
-  tg("OVER 1.5 90% NAZIONI - Analizzo...",cid,True)
-  today=datetime.now(ROME).strftime("%Y-%m-%d")
-  data=api(f"https://v3.football.api-sports.io/fixtures?date={today}") or []
-  if data=="LIMIT":
-   data=[]
-  now_dt=datetime.now(ROME)
-  sel=[]
-  chk=0
-  for fx in data:
-   lg=fx.get("league",{})
-   co=lg.get("country")
-   if co not in TOP:
-    continue
-   if is_youth(lg.get("name","")):
-    continue
-   if fx.get("fixture",{}).get("status",{}).get("short")!="NS":
-    continue
-   try:
-    fd=fx.get("fixture",{}).get("date","").replace("Z","+00:00")
-    fdt=datetime.fromisoformat(fd).astimezone(ROME)
-   except:
-    continue
-   if fdt<now_dt:
-    continue
-   chk+=1
-   if chk>30:
-    break
-   tm=fx.get("teams",{})
-   hid=tm.get("home",{}).get("id")
-   aid=tm.get("away",{}).get("id")
-   perc=get_best90(hid,aid)
-   if perc=="LIMIT":
-    time.sleep(60)
-    perc=get_best90(hid,aid)
-   if not perc:
-    continue
-   ora=fdt.strftime("%H:%M")
-   hn=tm.get("home",{}).get("name")
-   an=tm.get("away",{}).get("name")
-   ln=lg.get("name","")
-   sel.append(f"{ora} [{co} - {ln}] {hn} vs {an} -> Over 1.5 @ {perc:.0f}%")
-   if len(sel)>=20:
-    break
-  if sel:
-   out=f"OVER 1.5 90% NAZIONI - {len(sel)} partite\n\n"
-   for i,m in enumerate(sel,1):
-    out+=f"{i}. {m}\n"
-   tg(out,cid,True)
-  else:
-   tg(f"0 partite 90% oggi. Controllate {chk}",cid,True)
- except Exception as e:
-  tg(f"Errore Over90: {e}",cid,True)
-def run_bolla(cid=None):
- tg("BOLLA - funzione vecchia mantenuta, usa OVER 1.5 90% per nuova versione",cid,True)
-def run_doppia(cid=None):
- try:
-  today=datetime.now(ROME).strftime("%Y-%m-%d")
-  data=api(f"https://v3.football.api-sports.io/fixtures?date={today}") or []
-  out=[]
-  tg("Cerco DOPPIA...",cid,True)
-  for fx in data:
-   lg=fx.get("league",{})
-   co=lg.get("country")
-   if co not in TOP:
-    continue
-   if lg.get("id")!=TOP.get(co):
-    continue
-   if is_youth(lg.get("name","")):
-    continue
-   if fx.get("fixture",{}).get("status",{}).get("short")!="NS":
-    continue
-   fid=fx.get("fixture",{}).get("id")
-   odd=get_over_odd(fid)
-   if odd is None or odd>1.55:
-    continue
-   ora=str(fx.get("fixture",{}).get("date",""))[11:16]
-   tm=fx.get("teams",{})
-   hn=tm.get("home",{}).get("name")
-   an=tm.get("away",{}).get("name")
-   ln=lg.get("name","")
-   out.append(f"{ora} [{co} - {ln}] {hn} vs {an} OVER 1.5 @ {odd}")
-   time.sleep(0.3)
-   if len(out)>=15:
-    break
-  if out:
-   txt="DOPPIA "+str(len(out))+" OVER 1.5\n\n"
-   for i,m in enumerate(out,1):
-    txt+=f"{i}. {m}\n"
-   tg(txt,cid,True)
-  else:
-   tg("Nessuna DOPPIA oggi",cid,True)
- except Exception as e:
-  tg(f"Errore doppia {e}",cid,True)
-def get_gialli_avg_team(team_id):
- try:
-  u=f"https://v3.football.api-sports.io/fixtures?team={team_id}&last=10&status=FT"
-  data=api(u)
-  if data=="LIMIT":
-   return "LIMIT"
-  if not data or len(data)<5:
-   return None
-  tot=0
-  cnt=0
-  for fx in data[:10]:
-   fid=fx.get("fixture",{}).get("id")
-   st=api(f"https://v3.football.api-sports.io/fixtures/statistics?fixture={fid}")
-   if st=="LIMIT":
-    return "LIMIT"
-   if not st:
-    continue
-   for ts in st:
-    if str(ts.get("team",{}).get("id"))!=str(team_id):
-     continue
-    found=False
-    yc=0
-    for x in ts.get("statistics",[]):
-     if "yellow" in (x.get("type") or "").lower():
-      found=True
-      try:
-       yc+=int(str(x.get("value") or 0))
-      except:
-       pass
-    if found:
-     cnt+=1
-     if yc>=1:
-      tot+=1
-   time.sleep(0.25)
-  if cnt<3:
-   return None
-  return tot/cnt*100
- except:
-  return None
-def run_gialli(cid=None):
- try:
-  tg("GIALLI 65% WORLDWIDE - Analizzo...",cid,True)
-  today=datetime.now(ROME).strftime("%Y-%m-%d")
-  data=api(f"https://v3.football.api-sports.io/fixtures?date={today}") or []
-  if data=="LIMIT":
-   data=[]
-  now_dt=datetime.now(ROME)
-  eligible=[]
-  for fx in data:
-   lg=fx.get("league",{})
-   if is_youth(lg.get("name","")):
-    continue
-   if fx.get("fixture",{}).get("status",{}).get("short")!="NS":
-    continue
-   try:
-    fd=fx.get("fixture",{}).get("date","").replace("Z","+00:00")
-    fdt=datetime.fromisoformat(fd).astimezone(ROME)
-   except:
-    continue
-   if fdt<now_dt:
-    continue
-   eligible.append((fdt,fx))
-  sel=[]
-  chk=0
-  for fdt,fx in eligible[:40]:
-   lg=fx.get("league",{})
-   co=lg.get("country")
-   chk+=1
-   tm=fx.get("teams",{})
-   hid=tm.get("home",{}).get("id")
-   aid=tm.get("away",{}).get("id")
-   g1=get_gialli_avg_team(hid)
-   if g1=="LIMIT":
-    time.sleep(60)
-    g1=get_gialli_avg_team(hid)
-   if not isinstance(g1,float):
-    continue
-   time.sleep(0.4)
-   g2=get_gialli_avg_team(aid)
-   if g2=="LIMIT":
-    time.sleep(60)
-    g2=get_gialli_avg_team(aid)
-   if not isinstance(g2,float):
-    continue
-   avg=(g1+g2)/2
-   if avg>=65:
-    ora=fdt.strftime("%H:%M")
-    hn=tm.get("home",{}).get("name")
-    an=tm.get("away",{}).get("name")
-    ln=lg.get("name","")
-    sel.append(f"{ora} [{co} - {ln}] {hn} vs {an} -> Gialli {avg:.0f}%")
-    if len(sel)>=15:
-     break
-  if sel:
-   out=f"GIALLI 65% - {len(sel)} partite\n\n"
-   for i,m in enumerate(sel,1):
-    out+=f"{i}. {m}\n"
-   tg(out,cid,True)
-  else:
-   tg(f"0 partite gialli 65% oggi. Controllate {chk} su {len(eligible)} nel mondo",cid,True)
- except Exception as e:
-  tg(f"Errore Gialli: {e}",cid,True)
-def get_builder_odds(fid):
- try:
-  u="https://v3.football.api-sports.io/odds?fixture="+str(fid)
-  data=api(u)
-  if not data or data=="LIMIT":
-   return None
-  odds={}
-  for book in data[0].get("bookmakers",[])[:4]:
-   for bet in book.get("bets",[]):
-    bname=bet.get("name","")
-    for v in bet.get("values",[]):
-     try:
-      o=float(v.get("odd"))
-     except:
-      continue
-     val=v.get("value","")
-     if "Over 1.5" in val and "o15" not in odds:
-      odds["o15"]=o
-     if "Yes" in val and "Both Teams" in bname and "gg" not in odds:
-      odds["gg"]=o
-     if "Over 4.5" in val and "Corners" in bname and "o45c" not in odds:
-      odds["o45c"]=o
-     if "Over 6.5" in val and "Corners" in bname and "o65c" not in odds:
-      odds["o65c"]=o
-  return odds
- except:
-  return None
-def build_builder_combo(odds):
- combos=[]
- if "o15" in odds and "gg" in odds:
-  tot=odds["o15"]*odds["gg"]
-  if 1.65 <= tot <= 2.1:
-   combos.append((tot,f"OVER 1.5 ({odds['o15']}) + GG ({odds['gg']}) = {tot:.2f}"))
- if "o15" in odds and "o45c" in odds:
-  tot=odds["o15"]*odds["o45c"]
-  if 1.65 <= tot <= 2.1:
-   combos.append((tot,f"OVER 1.5 + OVER 4.5 Angoli = {tot:.2f}"))
- if "o65c" in odds:
-  if 1.65 <= odds["o65c"] <= 2.1:
-   combos.append((odds["o65c"],f"OVER 6.5 Angoli = {odds['o65c']:.2f}"))
- combos.sort(key=lambda x: abs(x[0]-1.82))
- return combos[0] if combos else None
-def run_bad_builder(cid=None):
- try:
-  tg("BAD BUILDER 1.82 WORLDWIDE - GIORNO E NOTTE - Cerco in TUTTO IL MONDO...",cid,True)
-  now_rome=datetime.now(ROME)
-  dates=[]
-  for i in range(3):
-   d=(now_rome+timedelta(days=i)).strftime("%Y-%m-%d")
-   dates.append(d)
-  sel=[]
-  for dt in dates:
-   data=api(f"https://v3.football.api-sports.io/fixtures?date={dt}") or []
-   if data=="LIMIT":
-    time.sleep(60)
-    continue
-   for fx in data:
-    if fx.get("fixture",{}).get("status",{}).get("short")!="NS":
-     continue
-    lg=fx.get("league",{})
-    if is_youth(lg.get("name","")):
-     continue
-    fid=fx.get("fixture",{}).get("id")
-    tm=fx.get("teams",{})
-    hn=tm.get("home",{}).get("name")
-    an=tm.get("away",{}).get("name")
-    co=lg.get("country")
-    ln=lg.get("name")
+def get_team_stats(fid):
+ st=api(f"https://v3.football.api-sports.io/fixtures/statistics?fixture={fid}")
+ if st=="LIMIT":
+  return "LIMIT"
+ teams=[]
+ if not st or len(st)<2:
+  return teams
+ for s in st:
+  if not isinstance(s,dict):
+   continue
+  nome=s.get("team",{}).get("name","?")
+  sot=0
+  cor=0
+  pos=0
+  for x in s.get("statistics",[]):
+   t=x.get("type","")
+   v=x.get("value")
+   if "Shots on Goal" in t:
     try:
-     fd=fx.get("fixture",{}).get("date","").replace("Z","+00:00")
-     fdt=datetime.fromisoformat(fd).astimezone(ROME)
-     ora=fdt.strftime("%d/%m %H:%M")
+     sot=int(str(v))
     except:
-     ora=dt
-    odds=get_builder_odds(fid)
-    if not odds or len(odds)<2:
-     time.sleep(0.2)
-     continue
-    combo=build_builder_combo(odds)
-    if combo:
-     tot,desc=combo
-     sel.append(f"{ora} [{co} - {ln}] {hn} vs {an}\n -> {desc}")
-    time.sleep(0.3)
-    if len(sel)>=15:
-     break
-   if len(sel)>=15:
+     pass
+   if "corner" in t.lower():
+    try:
+     cor=int(str(v))
+    except:
+     pass
+   if "possession" in t.lower():
+    try:
+     pos=int(str(v).replace("%",""))
+    except:
+     pass
+  teams.append((nome,sot,cor,pos))
+ return teams
+def fmt(g,mm=None):
+ lg=g.get("league",{})
+ tm=g.get("teams",{})
+ gh=g.get("goals",{}).get("home")
+ ga=g.get("goals",{}).get("away")
+ if mm is None:
+  mm=g.get("fixture",{}).get("status",{}).get("elapsed")
+ return f"[{lg.get('country','')} - {lg.get('name','')}] {tm.get('home',{}).get('name','?')} {gh}-{ga} {tm.get('away',{}).get('name','?')} {mm}'"
+# --- STATS ULTIME 10 (cache 30 min) ---
+def last10_fixtures(tid):
+ ck=f"fx10_{tid}"
+ v=cache_get(ck)
+ if v is not None:
+  return v
+ u=f"https://v3.football.api-sports.io/fixtures?team={tid}&last=10&status=FT"
+ data=api(u)
+ if data=="LIMIT":
+  return "LIMIT"
+ cache_set(ck,data)
+ return data
+def team_percs(tid):
+ ck=f"perc_{tid}"
+ v=cache_get(ck)
+ if v is not None:
+  return v
+ data=last10_fixtures(tid)
+ if data=="LIMIT":
+  return "LIMIT"
+ if not data or len(data)<5:
+  return None
+ tot=len(data)
+ o15=0
+ o25=0
+ gg=0
+ w=0
+ d=0
+ m15=0
+ for f in data:
+  gh=f.get("goals",{}).get("home") or 0
+  ga=f.get("goals",{}).get("away") or 0
+  tg_=gh+ga
+  if tg_>=2:
+   o15+=1
+  if tg_>=3:
+   o25+=1
+  if gh>0 and ga>0:
+   gg+=1
+  if 1<=tg_<=5:
+   m15+=1
+  tid_h=f.get("teams",{}).get("home",{}).get("id")
+  tid_a=f.get("teams",{}).get("away",{}).get("id")
+  if (tid==tid_h and gh>ga) or (tid==tid_a and ga>gh):
+   w+=1
+  elif gh==ga:
+   d+=1
+ out={"tot":tot,"o15":o15/tot*100,"o25":o25/tot*100,"gg":gg/tot*100,"m15":m15/tot*100,"wx":(w+d)/tot*100}
+ cache_set(ck,out)
+ return out
+def fixture_markets(fx):
+ tm=fx.get("teams",{})
+ hid=tm.get("home",{}).get("id")
+ aid=tm.get("away",{}).get("id")
+ hn=tm.get("home",{}).get("name","?")
+ an=tm.get("away",{}).get("name","?")
+ lg=fx.get("league",{})
+ label=f"[{lg.get('country','')} - {lg.get('name','')}]"
+ p1=team_percs(hid)
+ if p1=="LIMIT":
+  return "LIMIT",None
+ time.sleep(0.3)
+ p2=team_percs(aid)
+ if p2=="LIMIT":
+  return "LIMIT",None
+ if p1 is None or p2 is None:
+  return None,None
+ mk=[]
+ def add(nome,p):
+  if p>=85:
+   mk.append((nome,p))
+ add("Over 1.5",(p1["o15"]+p2["o15"])/2)
+ add("Over 2.5",(p1["o25"]+p2["o25"])/2)
+ add("GG",(p1["gg"]+p2["gg"])/2)
+ add("Multigol 1-5",(p1["m15"]+p2["m15"])/2)
+ add("1X",p1["wx"])
+ add("X2",p2["wx"])
+ return mk,(label,hn,an)
+def run_quota180(cid=None):
+ try:
+  tg("QUOTA 1.80 SICURA 90% - Analizzo TUTTE le partite di oggi nel mondo...",cid,True)
+  today=datetime.now(ROME).strftime("%Y-%m-%d")
+  data=api(f"https://v3.football.api-sports.io/fixtures?date={today}") or []
+  if data=="LIMIT":
+   data=[]
+  now_dt=datetime.now(ROME)
+  markets=[]
+  chk=0
+  for fx in data:
+   if fx.get("fixture",{}).get("status",{}).get("short")!="NS":
+    continue
+   try:
+    fd=fx.get("fixture",{}).get("date","").replace("Z","+00:00")
+    fdt=datetime.fromisoformat(fd).astimezone(ROME)
+   except:
+    continue
+   if fdt<now_dt:
+    continue
+   chk+=1
+   if chk>60:
     break
-  if sel:
-   out=f"BAD BUILDER 1.82 WORLDWIDE - {len(sel)} partite (MONDO)\n\n"
-   for i,m in enumerate(sel,1):
-    out+=f"{i}. {m}\n\n"
-   tg(out,cid,True)
-  else:
-   tg("0 partite builder trovate in tutto il mondo adesso",cid,True)
+   mk,info=fixture_markets(fx)
+   if mk=="LIMIT":
+    time.sleep(60)
+    mk,info=fixture_markets(fx)
+   if mk and info:
+    for nome,p in mk:
+     markets.append((p,f"{info[0]} {info[1]} vs {info[2]} -> {nome} {p:.0f}%"))
+   time.sleep(0.3)
+  if not markets:
+   tg(f"0 mercati sopra 85% oggi. Analizzate {chk} partite",cid,True)
+   return
+  markets.sort(key=lambda x:x[0],reverse=True)
+  tickets=[]
+  cur=[]
+  cur_q=1.0
+  for p,desc in markets:
+   q=100/p
+   nq=cur_q*q
+   if nq>1.90:
+    if cur and 1.70<=cur_q<=1.90:
+     tickets.append(list(cur))
+    cur=[(p,desc)]
+    cur_q=q
+   else:
+    cur.append((p,desc))
+    cur_q=nq
+   if 1.70<=cur_q<=1.90:
+    tickets.append(list(cur))
+    cur=[]
+    cur_q=1.0
+  if cur and 1.70<=cur_q<=1.90:
+   tickets.append(list(cur))
+  if not tickets:
+   tg(f"Nessuna combinazione in quota 1.70-1.90 trovata su {len(markets)} mercati sopra 85%",cid,True)
+   return
+  out=f"QUOTA 1.80 SICURA 90% - {len(tickets)} combinazioni (da {chk} partite, {len(markets)} mercati 85%+)\n\n"
+  for i,t in enumerate(tickets,1):
+   q=1.0
+   for p,desc in t:
+    q*=100/p
+   out+=f"📋 COMBINAZIONE {i} - Quota finale {q:.2f}\n"
+   for p,desc in t:
+    out+=f"  - {desc} (quota {100/p:.2f})\n"
+   out+="\n"
+  tg(out,cid,True)
  except Exception as e:
-  tg(f"Errore Builder: {e}",cid,True)
-_basket_cache={}
-def basket_api(path):
+  tg(f"Errore Quota 1.80: {e}",cid,True)
+# --- BASKET 80%+ (The Odds API, tutto il mondo) ---
+def all_basketball_sports():
+ data=odds_api(f"https://api.the-odds-api.com/v4/sports/?apiKey={ODDS_KEY or ''}")
+ sports=[]
+ if isinstance(data,list):
+  for sp in data:
+   if isinstance(sp,dict):
+    k=sp.get("key","")
+    if isinstance(k,str) and k.startswith("basketball_"):
+     sports.append(k)
+ return sports
+def run_basket80(cid=None):
  try:
-  r=requests.get("https://v1.basketball.api-sports.io"+path,headers={"x-apisports-key":KEY},timeout=30)
-  if r.status_code==429:
-   return "LIMIT"
-  return r.json().get("response",[])
- except:
-  return []
-def get_basket_handicap_games():
- today=date.today().strftime('%Y-%m-%d')
- games=basket_api(f"/games?date={today}")
- if not games or games=="LIMIT":
-  return []
- sel=[]
- for g in games:
-  gid=g.get("id")
-  if not gid:
-   continue
-  odds=basket_api(f"/odds?game={gid}")
-  time.sleep(0.4)
-  if not odds or odds=="LIMIT":
-   continue
-  hcp=None
-  for o in odds:
-   for b in o.get("bets",[]):
-    bn=(b.get("name") or "").lower()
-    if "handicap" in bn or "spread" in bn:
-     for v in b.get("values",[]):
-      try:
-       vv=float(v.get("value"))
-      except:
+  tg("BASKET 80%+ - Analizzo TUTTE le partite di oggi nel mondo...",cid,True)
+  today=datetime.now(ROME).strftime("%Y-%m-%d")
+  sports=all_basketball_sports()
+  sel=[]
+  for sport in sports:
+   url=f"https://api.the-odds-api.com/v4/sports/{sport}/odds/?apiKey={ODDS_KEY or ''}&regions=eu,us,uk,au&markets=h2h&oddsFormat=decimal"
+   data=odds_api(url)
+   if not isinstance(data,list):
+    time.sleep(0.2)
+    continue
+   for gm in data:
+    if not isinstance(gm,dict):
+     continue
+    ct=gm.get("commence_time","")
+    if not isinstance(ct,str) or not ct.startswith(today):
+     continue
+    best={}
+    for bm in gm.get("bookmakers",[]):
+     if not isinstance(bm,dict):
+      continue
+     for mkt in bm.get("markets",[]):
+      if not isinstance(mkt,dict) or mkt.get("key")!="h2h":
        continue
-      if vv>=12:
-       hcp=vv
-       break
-     if hcp:
-      break
-    if hcp:
-     break
-  if hcp and hcp>=12:
-   lg=g.get("league",{})
-   sel.append({
-    "id":gid,
-    "time":g.get("time",""),
-    "league":(lg.get("name") or ""),
-    "country":(lg.get("country") or ""),
-    "home":g.get("teams",{}).get("home",{}).get("name","?"),
-    "away":g.get("teams",{}).get("away",{}).get("name","?"),
-    "handicap":hcp
-   })
- _basket_cache["today"]=sel
- _basket_cache["date"]=today
- return sel
-def run_basket_handicap(cid=None):
- try:
-  tg("🏀 BASKET HANDICAP 12+ - Analizzo partite di oggi nel mondo...",cid,True)
-  sel=get_basket_handicap_games()
-  if sel:
-   out=f"🏀 BASKET HANDICAP 12+ ODIERNE - Trovate {len(sel)} partite\n\n"
-   for i,g in enumerate(sel,1):
-    ora=g["time"][11:16] if len(g["time"])>=16 else g["time"]
-    out+=f"{ora} - {g['league']} - {g['home']} vs {g['away']} - Handicap {g['handicap']}\n"
-   tg(out,cid,True)
-  else:
-   tg(f"🏀 BASKET HANDICAP 12+ ODIERNE - Trovate 0 partite",cid,True)
+      for o in mkt.get("outcomes",[]):
+       if not isinstance(o,dict):
+        continue
+       nome=o.get("name","")
+       try:
+        q=float(o.get("price"))
+       except:
+        continue
+       if nome not in best or q<best[nome]:
+        best[nome]=q
+    if len(best)<2:
+     continue
+    probs={n:100/q for n,q in best.items()}
+    tot=sum(probs.values())
+    if tot<=0:
+     continue
+    for n,q in best.items():
+     p=probs[n]/tot*100
+     if p>=80:
+      home=gm.get("home_team","?")
+      away=gm.get("away_team","?")
+      try:
+       fdt=datetime.fromisoformat(ct.replace("Z","+00:00")).astimezone(ROME)
+       ora=fdt.strftime("%H:%M")
+      except:
+       ora="?"
+      nome_l=sport.replace("basketball_","").upper()
+      sel.append((p,f"[{nome_l}] {home} vs {away} {ora} -> {n} vince {p:.0f}% (quota {q:.2f})"))
+    time.sleep(0.2)
+  if not sel:
+   tg("0 partite basket 80%+ oggi nel mondo",cid,True)
+   return
+  sel.sort(key=lambda x:x[0],reverse=True)
+  out=f"🏀 BASKET 80%+ - {len(sel)} partite di oggi\n\n"
+  for p,desc in sel:
+   out+=f"{desc}\n"
+  tg(out,cid,True)
  except Exception as e:
-  tg(f"Errore Basket Handicap: {e}",cid,True)
-def check_basket_alert():
- avvisati=set()
+  tg(f"Errore Basket 80%: {e}",cid,True)
+def live_loop():
+ tg("BOT V56 SLIM ATTIVO - ZERO FILTRI - TUTTO IL MONDO 24H",None)
  while True:
   try:
    if is_paused:
-    time.sleep(600)
+    time.sleep(30)
     continue
-   today=date.today().strftime('%Y-%m-%d')
-   if _basket_cache.get("date")==today:
-    sel=_basket_cache.get("today",[])
-   else:
-    sel=get_basket_handicap_games()
-   now=datetime.now(ROME)
-   for g in sel:
-    gid=g.get("id")
-    if gid in avvisati:
+   games=api("https://v3.football.api-sports.io/fixtures?live=all")
+   if games=="LIMIT":
+    time.sleep(3600)
+    continue
+   if not games:
+    time.sleep(60)
+    continue
+   for g in games:
+    fid=g.get("fixture",{}).get("id")
+    mm=g.get("fixture",{}).get("status",{}).get("elapsed")
+    if mm is None:
      continue
-    try:
-     fd=(g.get("time") or "").replace("Z","+00:00")
-     fdt=datetime.fromisoformat(fd).astimezone(ROME)
-    except:
+    gh=g.get("goals",{}).get("home")
+    ga=g.get("goals",{}).get("away")
+    tm=g.get("teams",{})
+    home=tm.get("home",{}).get("name")
+    away=tm.get("away",{}).get("name")
+    label=fmt(g,mm)
+    if fid not in av_sfiga_score:
+     av_sfiga_score[fid]=(gh,ga)
+    else:
+     oh,oa=av_sfiga_score[fid]
+     if gh!=oh or ga!=oa:
+      chi="HOME" if gh>oh else "AWAY"
+      av_sfiga_score[fid]=(gh,ga)
+      sf=get_sfigata(fid)
+      if sf:
+       tipo,qs,tf,qf=sf
+       if chi==tipo:
+        sg=gh if tipo=="HOME" else ga
+        fg=ga if tipo=="HOME" else gh
+        if sg>=fg:
+         stato="PAREGGIA" if sg==fg else "VANTAGGIO"
+         ns=home if tipo=="HOME" else away
+         nf=away if tipo=="HOME" else home
+         tg(f"⚫ SFIGATA {stato} {label}\nSfigata {ns} @{qs}\nFavorita {nf} @{qf}")
+         av_sfiga_sent.add(fid)
+    stats=get_team_stats(fid)
+    if stats=="LIMIT":
+     time.sleep(3600)
      continue
-    diff=fdt-now
-    mins=diff.total_seconds()/60
-    if 15<=mins<=30:
-     ora=fdt.strftime("%H:%M")
-     tg(f"⏰ TRA 20 MIN - BASKET - {g['league']} - {g['home']} vs {g['away']} - Handicap {g['handicap']} - Inizia alle {ora}")
-     avvisati.add(gid)
+    sot=sum(t[1] for t in stats)
+    cor=sum(t[2] for t in stats)
+    if 30<=mm<=45 and fid not in av_s_first:
+     if sot>=4 or cor>=6:
+      tg(f"🔥 PREPARATI {label} Tiri in porta:{sot} Corner:{cor}")
+      av_s_first.add(fid)
+    if 60<=mm<=85 and fid not in av_s:
+     if sot>=7:
+      tg(f"🚀 GIOCALO {label} Tiri in porta:{sot}")
+      av_s.add(fid)
+      av_g[fid]=gh+ga
+    for nome,s,corp,pos in stats:
+     key=(fid,nome)
+     if key in av_sts:
+      continue
+     if s>=3 and corp>=4 and pos>60:
+      av_sts[key]=True
+      tg(f"⚽ STA PER SEGNARE {label}\n{nome}: Tiri in porta {s} | Corner {corp} | Possesso {pos}%")
+   for g in games:
+    fid=g.get("fixture",{}).get("id")
+    if fid in av_g:
+     gh2=g.get("goals",{}).get("home")
+     ga2=g.get("goals",{}).get("away")
+     if gh2+ga2>av_g[fid]:
+      tg(f"🟢 GOAL VINTO! {fmt(g)}")
+      del av_g[fid]
+   time.sleep(60)
   except Exception as e:
    print(e)
-  time.sleep(600)
+   time.sleep(15)
 def acquire_single_instance():
- f=open("/tmp/bot_v54.lock","w")
+ f=open("/tmp/bot_v56.lock","w")
  try:
   fcntl.flock(f,fcntl.LOCK_EX|fcntl.LOCK_NB)
   return f
@@ -690,175 +481,30 @@ def poll():
      if "chiudi menu" in low:
       tg("Menu chiuso",cid,True,True)
       continue
-     if "apri menu" in low:
-      tg("Menu aperto V55 BETANO",cid,True,False)
-      continue
      if "spegni" in low:
       is_paused=True
-      tg("PAUSA",cid,True)
+      tg("PAUSA",cid)
       continue
      if "accendi" in low or "/start" in low:
       is_paused=False
-      tg("V55 BETANO LIVE ATTIVO",cid,True)
+      tg("BOT V56 SLIM ATTIVO - ZERO FILTRI - TUTTO IL MONDO 24H",cid,True)
       continue
      if "status" in low:
-      tg("STATUS V55 BETANO OK",cid,True)
+      tg("STATUS V56 SLIM - QUOTA 1.80 + BASKET 80% + LIVE 24H OK",cid)
       continue
-     if "basket" in low or "handicap" in low or "12+" in low:
-      run_basket_handicap(cid)
+     if "quota" in low or "1.80" in low:
+      run_quota180(cid)
       continue
-     if "over 1.5" in low and "90" in low:
-      run_over90(cid)
-      continue
-     if "bolla" in low:
-      run_bolla(cid)
-      continue
-     if "doppia" in low:
-      run_doppia(cid)
-      continue
-     if "gialli" in low:
-      run_gialli(cid)
-      continue
-     if "angolo" in low and "builder" not in low:
-      run_corner_over65(cid)
-      continue
-     if "builder" in low:
-      run_bad_builder(cid)
+     if "basket" in low:
+      run_basket80(cid)
       continue
   except:
    pass
   time.sleep(2)
-def live_loop():
- tg("BOT V55 BETANO LIVE DIRECT ATTIVO",None,True)
- while True:
-  try:
-   if is_paused:
-    time.sleep(30)
-    continue
-   now=datetime.now(ITALY)
-   if 2<=now.hour<6:
-    time.sleep(300)
-    continue
-   games=api("https://v3.football.api-sports.io/fixtures?live=all")
-   if games=="LIMIT":
-    time.sleep(3600)
-    continue
-   if not games:
-    time.sleep(60)
-    continue
-   for g in games:
-    fid=g.get("fixture",{}).get("id")
-    mm=g.get("fixture",{}).get("status",{}).get("elapsed")
-    if mm is None:
-     continue
-    gh=g.get("goals",{}).get("home")
-    ga=g.get("goals",{}).get("away")
-    tm=g.get("teams",{})
-    home=tm.get("home",{}).get("name")
-    away=tm.get("away",{}).get("name")
-    lg=g.get("league",{})
-    label=f"[{lg.get('country','')} - {lg.get('name','')}]"
-    if fid not in av_sfiga_score:
-     av_sfiga_score[fid]=(gh,ga)
-    else:
-     oh,oa=av_sfiga_score[fid]
-     if gh!=oh or ga!=oa:
-      chi="HOME" if gh>oh else "AWAY"
-      av_sfiga_score[fid]=(gh,ga)
-      sf=None
-      if lg.get("country") in TOP and fid not in av_sfiga_sent:
-       sf=get_sfigata(fid)
-      if sf:
-       tipo,qs,tf,qf=sf
-       if chi==tipo:
-        sg=gh if tipo=="HOME" else ga
-        fg=ga if tipo=="HOME" else gh
-        if sg>=fg:
-         stato="PAREGGIA" if sg==fg else "VANTAGGIO"
-         ns=home if tipo=="HOME" else away
-         nf=away if tipo=="HOME" else home
-         tg(f"⚫ SFIGATA {stato} {mm}' {label} {home} {gh}-{ga} {away}\nSfigata {ns} @{qs}\nFavorita {nf} @{qf}")
-         av_sfiga_sent.add(fid)
-    if 30<=mm<=45 and fid not in av_s_first:
-     u="https://v3.football.api-sports.io/fixtures/statistics?fixture="+str(fid)
-     st=api(u)
-     sot=0
-     cor=0
-     if st and len(st)>=2:
-      for s in st:
-       for x in s.get("statistics",[]):
-        t=x.get("type","")
-        if "Shots on Goal" in t:
-         try:
-          sot+=int(str(x.get("value") or 0))
-         except:
-          pass
-        if "corner" in t.lower():
-         try:
-          cor+=int(str(x.get("value") or 0))
-         except:
-          pass
-     if sot>=4 or cor>=6:
-      tg(f"🔥 PREPARATI {mm}' {label} {home} {gh}-{ga} {away} Tiri:{sot} Corner:{cor}")
-      av_s_first.add(fid)
-    if 60<=mm<=85 and fid not in av_s and (gh,ga) in [(0,0),(1,0),(0,1),(1,1)]:
-     sot=get_sot(fid)
-     if sot is not None and sot>=7:
-      dc="X2 + Multigol 1-5" if ga>gh else "1X + Multigol 1-5"
-      tg_inline(f"🚀 GIOCALO {mm}' {label} {home} {gh}-{ga} {away} Tiri in porta:{sot}\n\n- Over 0.5 Gol (quota stimata 1.60)\n- Gioca: {dc} (quota stimata 1.70)",[match_buttons(home,away)])
-      av_s.add(fid)
-      av_g[fid]=gh+ga
-   for g in games:
-    fid=g.get("fixture",{}).get("id")
-    if fid in av_g:
-     gh2=g.get("goals",{}).get("home")
-     ga2=g.get("goals",{}).get("away")
-     if gh2+ga2>av_g[fid]:
-      lg=g.get("league",{})
-      label=f"[{lg.get('country','')} - {lg.get('name','')}]"
-      tm=g.get("teams",{})
-      hn=tm.get("home",{}).get("name")
-      an=tm.get("away",{}).get("name")
-      tg(f"🟢 GOAL VINTO! {label} {hn} {gh2}-{ga2} {an}")
-      del av_g[fid]
-   time.sleep(60)
-  except Exception as e:
-   print(e)
-   time.sleep(15)
-def check_tripla_automatica():
- while True:
-  time.sleep(90*60)
-  try:
-   if is_paused:
-    continue
-   games=api("https://v3.football.api-sports.io/fixtures?live=all")
-   if not games or games=="LIMIT":
-    continue
-   cands=[]
-   for g in games:
-    fid=g.get("fixture",{}).get("id")
-    sot=get_sot(fid)
-    if sot is None or sot<7:
-     continue
-    tm=g.get("teams",{})
-    lg=g.get("league",{})
-    cands.append((sot,f"[{lg.get('country','')} - {lg.get('name','')}]",tm.get("home",{}).get("name"),tm.get("away",{}).get("name"),g.get("goals",{}).get("home"),g.get("goals",{}).get("away")))
-   if len(cands)<=15:
-    continue
-   top=sorted(cands,key=lambda x:x[0],reverse=True)[:3]
-   msg=f"🎯 TRIPLA AUTOMATICA DELLE {datetime.now(ROME).strftime('%H:%M')}\n\n"
-   rows=[]
-   for i,(sot,label,home,away,gh,ga) in enumerate(top,1):
-    msg+=f"{i}. {label} {home} {gh}-{ga} {away} Tiri in porta:{sot}\n"
-    rows.append(match_buttons(home,away))
-   tg_inline(msg,rows)
-  except Exception as e:
-   print(e)
 _LOCK=acquire_single_instance()
 if _LOCK:
  threading.Thread(target=poll,daemon=True).start()
  threading.Thread(target=live_loop,daemon=True).start()
- threading.Thread(target=check_tripla_automatica,daemon=True).start()
- threading.Thread(target=check_basket_alert,daemon=True).start()
+ threading.Thread(target=cache_cleaner,daemon=True).start()
 if __name__=="__main__":
  app.run(host="0.0.0.0",port=int(os.environ.get("PORT",10000)),use_reloader=False)
