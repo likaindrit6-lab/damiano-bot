@@ -20,6 +20,7 @@ av_sfiga_sent=set()
 av_sts={}
 _stats_cache={}
 appi_on=True
+appi_wake=threading.Event()
 STAKE=10.0
 MULTI_RANGES=[(1,2),(1,3),(1,4),(2,3),(2,4),(2,5),(1,5)]
 TAST={"keyboard":[[{"text":"QUOTA 1.80 SICURA 90%"},{"text":"BASKET 80%+"}],[{"text":"STATUS"},{"text":"ACCENDI"},{"text":"SPEGNI"}],[{"text":"APPI ON"},{"text":"APPI OFF"}],[{"text":"CHIUDI MENU"}]],"resize_keyboard":True}
@@ -568,7 +569,8 @@ def appi_scheduler():
     _summary_day=today_str()
     send_daily_summary()
    if not appi_on:
-    time.sleep(30)
+    appi_wake.wait(30)
+    appi_wake.clear()
     continue
    rows=day_rows()
    active=[r for r in rows if r.get("stato")=="attiva"]
@@ -591,7 +593,8 @@ def appi_scheduler():
      r=build_schedina()
      if r:
       notify_schedina(r)
-   time.sleep(60)
+   appi_wake.wait(60)
+   appi_wake.clear()
   except Exception as e:
    print(e)
    time.sleep(60)
@@ -611,6 +614,8 @@ def appi_toggle():
  from flask import request as rq
  d=rq.get_json(silent=True) or {}
  appi_on=bool(d.get("on"))
+ if appi_on:
+  appi_wake.set()
  return {"on":appi_on}
 # ================= FINE APPI =================
 def live_loop():
@@ -748,7 +753,8 @@ def poll():
       continue
      if "appi on" in low or "appi" in low:
       appi_on=True
-      tg("APPI AUTOMATICA ON - scalata quota 3 attiva, tutto parte da solo",cid)
+      tg("APPI AUTOMATICA ON - cerco subito la prima schedina da quota 3...",cid)
+      appi_wake.set()
       continue
      if "quota" in low or "1.80" in low:
       run_quota180(cid)
