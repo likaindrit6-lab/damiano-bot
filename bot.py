@@ -1,11 +1,13 @@
 import os,time,requests,threading,json,fcntl
-from flask import Flask
+from flask import Flask,Response
 from datetime import datetime,timezone,timedelta
 from zoneinfo import ZoneInfo
 BOT=os.getenv("BOT_TOKEN")
 CHAT=os.getenv("CHAT_ID")
 KEY=os.getenv("API_FOOTBALL_KEY")
 ODDS_KEY=os.getenv("ODDS_API_KEY")
+SB=os.getenv("VITE_SUPABASE_URL") or os.getenv("SUPABASE_URL")
+SBK=os.getenv("VITE_SUPABASE_ANON_KEY") or os.getenv("SUPABASE_ANON_KEY")
 ROME=ZoneInfo("Europe/Rome")
 is_paused=False
 last_id=0
@@ -17,12 +19,15 @@ av_sfiga_score={}
 av_sfiga_sent=set()
 av_sts={}
 _stats_cache={}
-TAST={"keyboard":[[{"text":"QUOTA 1.80 SICURA 90%"},{"text":"BASKET 80%+"}],[{"text":"STATUS"},{"text":"ACCENDI"},{"text":"SPEGNI"}],[{"text":"CHIUDI MENU"}]],"resize_keyboard":True}
+appi_on=True
+STAKE=10.0
+MULTI_RANGES=[(1,2),(1,3),(1,4),(2,3),(2,4),(2,5),(1,5)]
+TAST={"keyboard":[[{"text":"QUOTA 1.80 SICURA 90%"},{"text":"BASKET 80%+"}],[{"text":"STATUS"},{"text":"ACCENDI"},{"text":"SPEGNI"}],[{"text":"APPI ON"},{"text":"APPI OFF"}],[{"text":"CHIUDI MENU"}]],"resize_keyboard":True}
 TAST_C={"remove_keyboard":True}
 app=Flask(__name__)
 @app.route("/")
 def home():
- return "BOT V56 SLIM",200
+ return "BOT V56 SLIM + APPI SCALATA QUOTA 3",200
 def tg(m,cid=None,keys=False,chiudi=False):
  try:
   cid=cid or CHAT
@@ -365,8 +370,251 @@ def run_basket80(cid=None):
   tg(out,cid,True)
  except Exception as e:
   tg(f"Errore Basket 80%: {e}",cid,True)
+# ================= APPI - SCALATA QUOTA 3 AUTOMATICA =================
+def sb_request(method,path,body=None,params=None):
+ try:
+  if not SB or not SBK:
+   return None
+  h={"apikey":SBK,"Authorization":"Bearer "+SBK,"Content-Type":"application/json"}
+  r=requests.request(method,SB+"/rest/v1/"+path,headers=h,json=body,params=params,timeout=20)
+  if r.status_code>=400:
+   return None
+  if r.text.strip():
+   return r.json()
+  return []
+ except:
+  return None
+def today_str():
+ return datetime.now(ROME).strftime("%Y-%m-%d")
+def day_rows(giorno=None):
+ rows=sb_request("GET","schedine",params={"data_giorno":"eq."+(giorno or today_str()),"order":"creata_at.asc"})
+ return rows or []
+def used_teams(rows):
+ used=set()
+ for r in rows:
+  for p in r.get("partite") or []:
+   used.add(p.get("home",""))
+   used.add(p.get("away",""))
+ return {u for u in used if u}
+def fixture_odds(fid):
+ data=api("https://v3.football.api-sports.io/odds?fixture="+str(fid))
+ if not data or data=="LIMIT":
+  return None
+ mw={}
+ dc={}
+ multi={}
+ try:
+  for book in data[0].get("bookmakers",[])[:3]:
+   for bet in book.get("bets",[]):
+    bn=(bet.get("name") or "").lower()
+    for v in bet.get("values",[]):
+     val=(v.get("value") or "").strip()
+     try:
+      q=float(v.get("odd"))
+     except:
+      continue
+     if "match winner" in bn and val in ("Home","Draw","Away"):
+      k={"Home":"1","Draw":"X","Away":"2"}[val]
+      if k not in mw or q<mw[k]:
+       mw[k]=q
+     if "double chance" in bn and val in ("1X","12","X2"):
+      if val not in dc or q<dc[val]:
+       dc[val]=q
+     if "multigol" in bn:
+      val2=val.replace(" ","")
+      for a,b in MULTI_RANGES:
+       if val2==f"{a}-{b}":
+        if (a,b) not in multi or q<multi[(a,b)]:
+         multi[(a,b)]=q
+ except:
+  return None
+ if not mw or not dc or not multi:
+  return None
+ return mw,dc,multi
+def build_candidates():
+ rows=day_rows()
+ used=used_teams(rows)
+ now_dt=datetime.now(ROME)
+ data=api("https://v3.football.api-sports.io/fixtures?date="+today_str())
+ if not data or data=="LIMIT":
+  return [],used
+ cands=[]
+ for fx in data:
+  if fx.get("fixture",{}).get("status",{}).get("short")!="NS":
+   continue
+  try:
+   fd=fx.get("fixture",{}).get("date","").replace("Z","+00:00")
+   fdt=datetime.fromisoformat(fd).astimezone(ROME)
+  except:
+   continue
+  if fdt<now_dt+timedelta(minutes=10):
+   continue
+  tm=fx.get("teams",{})
+  hn=tm.get("home",{}).get("name","?")
+  an=tm.get("away",{}).get("name","?")
+  if hn in used or an in used:
+   continue
+  fid=fx.get("fixture",{}).get("id")
+  lg=fx.get("league",{})
+  label=f"[{lg.get('country','')} - {lg.get('name','')}]"
+  od=fixture_odds(fid)
+  if not od:
+   continue
+  mw,dc,multi=od
+  q1=mw.get("1",99)
+  q2=mw.get("2",99)
+  if q1<=q2:
+   fav=hn
+   side="1X"
+  else:
+   fav=an
+   side="X2"
+  dco=dc.get(side)
+  if not dco or dco<1.15:
+   continue
+  mv=None
+  mo=None
+  for key in sorted(multi,key=lambda k:multi[k]):
+   if multi[key]>=1.15:
+    mv=key
+    mo=multi[key]
+    break
+  if not mv:
+   continue
+  cands.append({"fid":fid,"label":label,"home":hn,"away":an,"fav":fav,"side":side,"dco":dco,"mr":mv,"mo":mo,"kick":fdt,"league_id":lg.get("id"),"kick_s":fdt.strftime("%H:%M")})
+  time.sleep(0.3)
+ return cands,used
+def build_schedina():
+ cands,used=build_candidates()
+ cands.sort(key=lambda c:c["dco"])
+ picks=[]
+ leagues=set()
+ q=1.0
+ for c in cands:
+  if c["league_id"] in leagues:
+   continue
+  ok=True
+  for p in picks:
+   if abs((c["kick"]-p["kick"]).total_seconds())<30*60:
+    ok=False
+    break
+  if not ok:
+   continue
+  nq=q*c["dco"]*c["mo"]
+  if nq>3.20:
+   continue
+  picks.append(c)
+  leagues.add(c["league_id"])
+  q=nq
+  if q>=2.80:
+   break
+ if q<2.80 or len(picks)<2:
+  return None
+ partite=[{"label":c["label"],"home":c["home"],"away":c["away"],"fav":c["fav"],"side":c["side"],"dco":c["dco"],"multigol":f"{c['mr'][0]}-{c['mr'][1]}","mo":c["mo"],"kick":c["kick_s"],"fid":c["fid"]} for c in picks]
+ row=sb_request("POST","schedine",{"data_giorno":today_str(),"partite":partite,"quota_totale":round(q,2),"stato":"attiva"})
+ if row and isinstance(row,list):
+  return row[0]
+ return None
+def notify_schedina(r):
+ out=f"🎟️ NUOVA SCHEDINA APPI - Quota {r['quota_totale']} - 10 EURO\n\n"
+ for p in r["partite"]:
+  out+=f"{p['kick']} {p['label']} {p['home']} vs {p['away']}\n"
+  out+=f"  -> {p['side']} ({p['fav']} favorita) @ {p['dco']}\n"
+  out+=f"  -> Multigol {p['multigol']} @ {p['mo']}\n\n"
+ out+=f"Quota totale: {r['quota_totale']}"
+ tg(out)
+def check_schedina(r):
+ for p in r["partite"]:
+  d=api("https://v3.football.api-sports.io/fixtures?id="+str(p["fid"]))
+  if not d or d=="LIMIT":
+   return None
+  fx=d[0]
+  st=fx.get("fixture",{}).get("status",{}).get("short","")
+  if st not in ("FT","AET","PEN"):
+   return None
+  gh=fx.get("goals",{}).get("home") or 0
+  ga=fx.get("goals",{}).get("away") or 0
+  tot=gh+ga
+  side=p["side"]
+  if side=="1X":
+   win=gh>=ga
+  elif side=="X2":
+   win=ga>=gh
+  else:
+   win=gh!=ga
+  if not win:
+   return "persa"
+  a,b=p["multigol"].split("-")
+  if not (int(a)<=tot<=int(b)):
+   return "persa"
+ return "vinta"
+def saldo_giorno(rows):
+ v=sum(1 for r in rows if r.get("stato")=="vinta")
+ p=sum(1 for r in rows if r.get("stato")=="persa")
+ won=round(sum(float(r["quota_totale"])*STAKE for r in rows if r.get("stato")=="vinta"),2)
+ spent=round(len(rows)*STAKE,2)
+ return len(rows),v,p,won,spent,round(won-spent,2)
+def send_daily_summary():
+ rows=day_rows()
+ n,v,p,won,spent,saldo=saldo_giorno(rows)
+ tg(f"🌙 RIEPILOGO APPI DEL GIORNO {today_str()}\n\nSchedine: {n} - Vinte: {v} - Perse: {p}\nSpeso: {spent:.0f} EURO\nVinto: {won:.2f} EURO\nSALDO OGGI CON 10 EURO: {saldo:+.2f} EURO")
+_summary_day=None
+def appi_scheduler():
+ global appi_on,_summary_day
+ while True:
+  try:
+   now=datetime.now(ROME)
+   if now.hour==23 and now.minute>=59 and _summary_day!=today_str():
+    _summary_day=today_str()
+    send_daily_summary()
+   if not appi_on:
+    time.sleep(30)
+    continue
+   rows=day_rows()
+   active=[r for r in rows if r.get("stato")=="attiva"]
+   if active:
+    r=active[0]
+    res=check_schedina(r)
+    if res:
+     n,v,p,won,spent,saldo=saldo_giorno(rows)
+     if res=="vinta":
+      sb_request("PATCH","schedine",{"stato":"vinta","risolta_at":datetime.now(ROME).isoformat()},{"id":"eq."+r["id"]})
+      nuovo=round(saldo+float(r["quota_totale"])*STAKE,2)
+      tg(f"✅ VINTA! Quota {r['quota_totale']} - +{round(float(r['quota_totale'])*STAKE,2)} EURO\n\nOggi: {n+1} schedine - Vinte: {v+1} - Perse: {p}\nSALDO OGGI CON 10 EURO: {nuovo:+.2f} EURO\n\nEcco la prossima schedina da quota 3...")
+     else:
+      sb_request("PATCH","schedine",{"stato":"persa","risolta_at":datetime.now(ROME).isoformat()},{"id":"eq."+r["id"]})
+      tg(f"❌ PERSA, riparto. Quota {r['quota_totale']} - -10 EURO\n\nOggi: {n+1} schedine - Vinte: {v} - Perse: {p+1}\nSALDO OGGI CON 10 EURO: {saldo:+.2f} EURO")
+     time.sleep(10)
+     continue
+   else:
+    if len(rows)<60:
+     r=build_schedina()
+     if r:
+      notify_schedina(r)
+   time.sleep(60)
+  except Exception as e:
+   print(e)
+   time.sleep(60)
+APPI_HTML="""<!DOCTYPE html><html lang="it"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>APPI - Scalata Quota 3</title><style>*{margin:0;padding:0;box-sizing:border-box}body{font-family:system-ui,sans-serif;background:#0d1117;color:#e6edf3;padding:20px}.w{max-width:640px;margin:0 auto}h1{font-size:22px;margin-bottom:4px}.s{color:#8b949e;font-size:14px;margin-bottom:16px}.p{background:#161b22;border:1px solid #30363d;border-radius:12px;padding:16px;margin-bottom:14px}.p h2{font-size:12px;text-transform:uppercase;color:#8b949e;margin-bottom:10px}.sr{display:flex;justify-content:space-between;align-items:center}.sw{position:relative;width:60px;height:30px}.sw input{opacity:0;width:0;height:0}.sl{position:absolute;inset:0;background:#30363d;border-radius:30px;cursor:pointer;transition:.2s}.sl:before{content:"";position:absolute;width:22px;height:22px;border-radius:50%;background:#e6edf3;top:4px;left:4px;transition:.2s}input:checked+.sl{background:#1a7f37}input:checked+.sl:before{transform:translateX(30px)}.sa{font-size:24px;font-weight:800}.pos{color:#3fb950}.neg{color:#f85149}.e{color:#8b949e;font-size:14px}.m{padding:10px;border:1px solid #30363d;border-radius:8px;margin-bottom:8px;background:#0d1117;font-size:14px}.b{padding:3px 10px;border-radius:16px;font-size:12px;font-weight:700}.bv{background:#1a3a1f;color:#3fb950}.bp{background:#4a1d20;color:#f85149}.h{display:flex;justify-content:space-between;padding:10px;border:1px solid #30363d;border-radius:8px;margin-bottom:6px;font-size:14px}</style></head><body><div class="w"><h1>APPI</h1><div class="s">Scalata Quota 3 Automatica</div><div class="p sr"><strong>APPI AUTOMATICA</strong><label class="sw"><input type="checkbox" id="sw" checked><span class="sl"></span></label></div><div class="p"><h2>SALDO OGGI CON 10 EURO</h2><div class="sa pos" id="sa">0 euro</div><div class="e" id="riep"></div></div><div class="p"><h2>Schedina attiva</h2><div id="at" class="e">Nessuna schedina attiva.</div></div><div class="p"><h2>Storico di oggi</h2><div id="st" class="e">Nessuna schedina oggi.</div></div></div><script>const $=id=>document.getElementById(id);$('sw').addEventListener('change',e=>{fetch('/api/appi/toggle',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({on:e.target.checked})})});async function rf(){try{const r=await fetch('/api/appi/state');if(!r.ok)return;const s=await r.json();$('sw').checked=s.on;const sa=$('sa');sa.textContent=(s.saldo>=0?'+':'')+s.saldo+' euro';sa.className='sa '+(s.saldo>=0?'pos':'neg');$('riep').textContent='Oggi: '+s.n+' schedine - '+s.vinte+' Vinte - '+s.perse+' Perse | Speso '+s.speso+' - Vinto '+s.vinto;const at=$('at');if(s.attiva){at.innerHTML='';for(const p of s.attiva.partite||[]){const d=document.createElement('div');d.className='m';d.textContent=p.kick+' '+p.label+' '+p.home+' vs '+p.away+' | '+p.side+' + Multigol '+p.multigol;at.appendChild(d)}const q=document.createElement('div');q.className='h';q.innerHTML='<span>Quota totale</span><strong>'+s.attiva.quota_totale+'</strong>';at.appendChild(q);at.className='';}else{at.textContent='Nessuna schedina attiva.';at.className='e';}const st=$('st');if(s.storico&&s.storico.length){st.innerHTML='';for(const x of s.storico){const d=document.createElement('div');d.className='h';const lb=x.stato==='vinta'?'VINTA':(x.stato==='persa'?'PERSA':'ATTIVA');const cl=x.stato==='vinta'?'bv':(x.stato==='persa'?'bp':'');d.innerHTML='<span>Quota '+x.quota_totale+' - '+(x.partite||[]).length+' partite</span><span class="b '+cl+'">'+lb+'</span>';st.appendChild(d)}st.className='';}else{st.textContent='Nessuna schedina oggi.';st.className='e';}}catch(e){}}setInterval(rf,10000);rf();</script></body></html>"""
+@app.route("/appi")
+def appi_page():
+ return Response(APPI_HTML,mimetype="text/html")
+@app.route("/api/appi/state")
+def appi_state():
+ rows=day_rows()
+ n,v,p,won,spent,saldo=saldo_giorno(rows)
+ attiva=next((r for r in rows if r.get("stato")=="attiva"),None)
+ return {"on":appi_on,"n":n,"vinte":v,"perse":p,"speso":spent,"vinto":won,"saldo":saldo,"attiva":attiva,"storico":list(reversed(rows))[:20]}
+@app.route("/api/appi/toggle",methods=["POST"])
+def appi_toggle():
+ global appi_on
+ from flask import request as rq
+ d=rq.get_json(silent=True) or {}
+ appi_on=bool(d.get("on"))
+ return {"on":appi_on}
+# ================= FINE APPI =================
 def live_loop():
- tg("BOT V56 SLIM ATTIVO - ZERO FILTRI - TUTTO IL MONDO 24H",None)
+ tg("BOT V56 SLIM + APPI ATTIVO - ZERO FILTRI - TUTTO IL MONDO 24H",None)
  while True:
   try:
    if is_paused:
@@ -452,7 +700,7 @@ def acquire_single_instance():
   f.close()
   return None
 def poll():
- global is_paused,last_id
+ global is_paused,last_id,appi_on
  try:
   if BOT:
    requests.get("https://api.telegram.org/bot"+BOT+"/deleteWebhook?drop_pending_updates=true",timeout=10)
@@ -487,10 +735,20 @@ def poll():
       continue
      if "accendi" in low or "/start" in low:
       is_paused=False
-      tg("BOT V56 SLIM ATTIVO - ZERO FILTRI - TUTTO IL MONDO 24H",cid,True)
+      tg("BOT V56 SLIM + APPI ATTIVO - ZERO FILTRI - TUTTO IL MONDO 24H",cid,True)
       continue
      if "status" in low:
-      tg("STATUS V56 SLIM - QUOTA 1.80 + BASKET 80% + LIVE 24H OK",cid)
+      rows=day_rows()
+      n,v,p,won,spent,saldo=saldo_giorno(rows)
+      tg(f"STATUS V56 SLIM + APPI\nLIVE 24H OK - QUOTA 1.80 OK - BASKET 80% OK\nAPPI: {'ON' if appi_on else 'OFF'}\nSchedine oggi: {n} - Vinte: {v} - Perse: {p}\nSPESO: {spent:.0f} - VINTO: {won:.2f} - SALDO: {saldo:+.2f} EURO",cid)
+      continue
+     if "appi off" in low:
+      appi_on=False
+      tg("APPI AUTOMATICA OFF - la scalata e in pausa",cid)
+      continue
+     if "appi on" in low or "appi" in low:
+      appi_on=True
+      tg("APPI AUTOMATICA ON - scalata quota 3 attiva, tutto parte da solo",cid)
       continue
      if "quota" in low or "1.80" in low:
       run_quota180(cid)
@@ -506,5 +764,6 @@ if _LOCK:
  threading.Thread(target=poll,daemon=True).start()
  threading.Thread(target=live_loop,daemon=True).start()
  threading.Thread(target=cache_cleaner,daemon=True).start()
+ threading.Thread(target=appi_scheduler,daemon=True).start()
 if __name__=="__main__":
  app.run(host="0.0.0.0",port=int(os.environ.get("PORT",10000)),use_reloader=False)
