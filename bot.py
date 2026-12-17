@@ -17,12 +17,51 @@ av_sfiga_score={}
 av_sfiga_sent=set()
 av_sts={}
 _stats_cache={}
-TAST={"keyboard":[[{"text":"QUOTA 1.80 SICURA 90%"},{"text":"BASKET METODO"}],[{"text":"VOLLEY"},{"text":"HOCKEY"},{"text":"PALLAMANO"}],[{"text":"STATUS"},{"text":"ACCENDI"},{"text":"SPEGNI"}],[{"text":"CHIUDI MENU"}]],"resize_keyboard":True}
+# --- BANCA BETFAIR EXCHANGE (solo avvisi Telegram, il bot non punta) ---
+# Damiano gioca in banca il risultato "quasi impossibile": se la squadra
+# che spinge fa gol, il risultato attuale non puo' piu' uscire e vince lui;
+# se la favorita a quota bassa e' in difficolta', banca la favorita.
+# Il pulsante riusa l'ultima scansione live gia' fatta dal bot: zero
+# chiamate API extra, zero token bruciati. Nessuna chiave Betfair.
+_live_banca={"ts":0,"signals":[]}
+_sfigata_cache={}
+def _banca_rischio(quota):
+ # Conto su 10 euro bancati: se entra incassi 10 (meno commissione
+ # Betfair), se salta perdi 10 x (quota-1). Es. quota 1.08 -> 0.80.
+ try:
+  q=float(quota)
+ except:
+  return "quota da vedere in Exchange"
+ if q<=1:
+  return "quota da vedere in Exchange"
+ return f"banchi 10\u20ac: se entra incassi 10\u20ac (meno commissione), se salta perdi {10*(q-1):.2f}\u20ac"
+def _banca_risultato(gh,ga):
+ return f"BANCA risultato attuale {gh}-{ga} (col prossimo gol quel risultato non puo' piu' uscire)"
+def run_banca(cid=None):
+ try:
+  eta=time.time()-_live_banca["ts"] if _live_banca["ts"] else None
+  segnali=_live_banca["signals"]
+  if eta is None or eta>180 or not segnali:
+   if is_paused:
+    tg("💱 BANCA BETFAIR: bot in pausa (SPEGNI), nessun segnale banca adesso. Premi ACCENDI e riprova tra un minuto.",cid,True)
+   elif eta is None:
+    tg("💱 BANCA BETFAIR: prima scansione live ancora in corso, nessun segnale banca adesso. Riprova tra un minuto.",cid,True)
+   else:
+    tg("💱 BANCA BETFAIR: nessun segnale banca adesso.",cid,True)
+   return
+  out=f"💱 BANCA BETFAIR EXCHANGE - {len(segnali)} segnali live adesso\n"
+  for sg in segnali:
+   out+=f"\n{sg['label']}\n  {sg['tipo']}\n  👉 {sg['banca']}\n  {sg['rischio']}\n"
+  out+="\nIl bot non entra in Betfair: vai tu in Exchange e banchi a mano. Quote banca da vedere li', salvo dove il conto e' gia' scritto."
+  tg(out,cid,True)
+ except Exception as e:
+  tg(f"Errore BANCA BETFAIR: {e}",cid,True)
+TAST={"keyboard":[[{"text":"QUOTA 1.80 SICURA 90%"},{"text":"BASKET METODO"}],[{"text":"VOLLEY"},{"text":"HOCKEY"},{"text":"PALLAMANO"}],[{"text":"STATUS"},{"text":"ACCENDI"},{"text":"SPEGNI"}],[{"text":"BANCA BETFAIR"},{"text":"CHIUDI MENU"}]],"resize_keyboard":True}
 TAST_C={"remove_keyboard":True}
 app=Flask(__name__)
 @app.route("/")
 def home():
- return "BOT V62 SPORT",200
+ return "BOT V63 BETFAIR",200
 def tg(m,cid=None,keys=False,chiudi=False):
  try:
   cid=cid or CHAT
@@ -589,8 +628,11 @@ def live_loop():
     time.sleep(3600)
     continue
    if not games:
+    _live_banca["ts"]=time.time()
+    _live_banca["signals"]=[]
     time.sleep(60)
     continue
+   segnali_banca=[]
    for g in games:
     fid=g.get("fixture",{}).get("id")
     mm=g.get("fixture",{}).get("status",{}).get("elapsed")
@@ -619,30 +661,53 @@ def live_loop():
          stato="PAREGGIA" if sg==fg else "VANTAGGIO"
          ns=home if tipo=="HOME" else away
          nf=away if tipo=="HOME" else home
-         tg(f"⚫ SFIGATA {stato} {label}\nSfigata {ns} @{qs}\nFavorita {nf} @{qf}")
+         tg(f"⚫ SFIGATA {stato} {label}\nSfigata {ns} @{qs}\nFavorita {nf} @{qf}\n💱 Betfair Exchange: BANCA favorita {nf} @{qf} - {_banca_rischio(qf)}")
          av_sfiga_sent.add(fid)
+         _sfigata_cache[fid]={"tipo":tipo,"ns":ns,"qs":qs,"nf":nf,"qf":qf}
+    if fid in _sfigata_cache and mm<=85:
+     sc=_sfigata_cache[fid]
+     sg=gh if sc["tipo"]=="HOME" else ga
+     fg=ga if sc["tipo"]=="HOME" else gh
+     if sg>=fg:
+      segnali_banca.append({"fid":fid,"prio":0,"label":label,"tipo":f"⚫ SFIGATA: favorita {sc['nf']} in difficolta' @{sc['qf']}","banca":f"BANCA favorita {sc['nf']} @{sc['qf']}","rischio":_banca_rischio(sc["qf"])})
     stats=get_team_stats(fid)
     if stats=="LIMIT":
      time.sleep(3600)
      continue
     sot=sum(t[1] for t in stats)
     cor=sum(t[2] for t in stats)
-    if 30<=mm<=45 and fid not in av_s_first:
-     if sot>=4 or cor>=6:
-      tg(f"🔥 PREPARATI {label} Tiri in porta:{sot} Corner:{cor}")
+    if 30<=mm<=45:
+     if (sot>=4 or cor>=6) and fid not in av_s_first:
+      tg(f"🔥 PREPARATI {label} Tiri in porta:{sot} Corner:{cor}\n💱 Betfair Exchange: preparati a {_banca_risultato(gh,ga)} se continua a spingere - quota da vedere in Exchange")
       av_s_first.add(fid)
-    if 60<=mm<=85 and fid not in av_s:
-     if sot>=7:
-      tg(f"🚀 GIOCALO {label} Tiri in porta:{sot}")
+     if sot>=4 or cor>=6:
+      segnali_banca.append({"fid":fid,"prio":3,"label":label,"tipo":f"🔥 PREPARATI: tiri in porta {sot}, corner {cor}","banca":f"preparati a {_banca_risultato(gh,ga)} se continua a spingere","rischio":"quota da vedere in Exchange"})
+    if 60<=mm<=85:
+     if sot>=7 and fid not in av_s:
+      tg(f"🚀 GIOCALO {label} Tiri in porta:{sot}\n💱 Betfair Exchange: {_banca_risultato(gh,ga)} / BANCA no altro gol - quota da vedere in Exchange")
       av_s.add(fid)
       av_g[fid]=gh+ga
+     if sot>=7:
+      segnali_banca.append({"fid":fid,"prio":2,"label":label,"tipo":f"🚀 GIOCALO: tiri in porta {sot}","banca":f"{_banca_risultato(gh,ga)} / BANCA no altro gol","rischio":"quota da vedere in Exchange"})
     for nome,s,corp,pos in stats:
+     if s>=3 and corp>=4 and pos>60:
+      segnali_banca.append({"fid":fid,"prio":1,"label":label,"tipo":f"⚽ STA PER SEGNARE: {nome} possesso {pos}%, tiri in porta {s}, corner {corp}","banca":f"{_banca_risultato(gh,ga)} / BANCA no gol","rischio":"quota da vedere in Exchange"})
      key=(fid,nome)
      if key in av_sts:
       continue
      if s>=3 and corp>=4 and pos>60:
       av_sts[key]=True
-      tg(f"⚽ STA PER SEGNARE {label}\n{nome}: Tiri in porta {s} | Corner {corp} | Possesso {pos}%")
+      tg(f"⚽ STA PER SEGNARE {label}\n{nome}: Tiri in porta {s} | Corner {corp} | Possesso {pos}%\n💱 Betfair Exchange: {_banca_risultato(gh,ga)} / BANCA no gol - quota da vedere in Exchange")
+   visti=set()
+   segnali_banca.sort(key=lambda x:x["prio"])
+   puliti=[]
+   for sg in segnali_banca:
+    k=(sg["fid"],sg["tipo"].split(":")[0])
+    if k not in visti:
+     visti.add(k)
+     puliti.append(sg)
+   _live_banca["ts"]=time.time()
+   _live_banca["signals"]=puliti
    for g in games:
     fid=g.get("fixture",{}).get("id")
     if fid in av_g:
@@ -702,7 +767,10 @@ def poll():
       tg("BOT V56 SLIM ATTIVO - ZERO FILTRI - TUTTO IL MONDO 24H",cid,True)
       continue
      if "status" in low:
-      tg("STATUS V62 - QUOTA 1.80 + BASKET/VOLLEY/HOCKEY/PALLAMANO (solo pre-match, handicap forte, avviso 20 min prima, 24H) + LIVE 24H OK",cid)
+      tg("STATUS V63 - QUOTA 1.80 + BASKET/VOLLEY/HOCKEY/PALLAMANO (solo pre-match, handicap forte, avviso 20 min prima, 24H) + LIVE 24H + BANCA BETFAIR (solo avvisi, il bot non punta) OK",cid)
+      continue
+     if "banca" in low or "betfair" in low:
+      run_banca(cid)
       continue
      if "quota" in low or "1.80" in low:
       run_quota180(cid)
