@@ -25,6 +25,12 @@ _stats_cache={}
 # chiamate API extra, zero token bruciati. Nessuna chiave Betfair.
 _live_banca={"ts":0,"signals":[]}
 _sfigata_cache={}
+_sfigata_banca_sent=set()
+# Regola Damiano 18/12/2026 (Viettel 1-1 al 37'): bancare la favorita
+# troppo presto e' rischioso, la favorita in casa ha ancora meta' partita
+# per segnare. La riga BANCA favorita esce solo dal 60' in poi, e solo
+# se la sfigata in quel momento non sta perdendo.
+BANCA_FAVORITA_DA_MINUTO=60
 def _banca_rischio(quota):
  # Conto su 10 euro bancati: se entra incassi 10 (meno commissione
  # Betfair), se salta perdi 10 x (quota-1). Es. quota 1.08 -> 0.80.
@@ -173,6 +179,14 @@ def get_team_stats(fid):
      pass
   teams.append((nome,sot,cor,pos))
  return teams
+def _righe_stats_sfigata(fid):
+ stats_sf=get_team_stats(fid)
+ if stats_sf and stats_sf!="LIMIT":
+  righe=""
+  for nome_s,sot_s,cor_s,pos_s in stats_sf:
+   righe+=f"\n{nome_s}: Tiri in porta {sot_s} | Corner {cor_s} | Possesso {pos_s}%"
+  return righe
+ return "\nStatistiche live non arrivate dalle API in questo momento"
 def fmt(g,mm=None):
  lg=g.get("league",{})
  tm=g.get("teams",{})
@@ -902,7 +916,8 @@ def live_loop():
          stato="PAREGGIA" if sg==fg else "VANTAGGIO"
          ns=home if tipo=="HOME" else away
          nf=away if tipo=="HOME" else home
-         tg(f"⚫ SFIGATA {stato} {label}\nSfigata {ns} @{qs}\nFavorita {nf} @{qf}\n💱 Betfair Exchange: BANCA favorita {nf} @{qf} - {_banca_rischio(qf)}")
+         tg(f"⚫ REPORT SFIGATA {stato} {label}\nMinuto gol sfigata: {mm}'\nSfigata {ns} @{qs}\nFavorita {nf} @{qf}{_righe_stats_sfigata(fid)}\n💱 Betfair Exchange: BANCA sfigata {ns} - quota da vedere in Exchange (pre-match @{qs}: per incassare 10€ rischi {round(10*(qs-1),2)}€, in live la quota scende)\nPunta altro gol a parte: se segna la favorita vinci entrambe, se segna chiunque la punta altro gol vince; perdi la banca solo se vince la sfigata")
+         _sfigata_banca_sent.add(fid)
          av_sfiga_sent.add(fid)
          _sfigata_cache[fid]={"tipo":tipo,"ns":ns,"qs":qs,"nf":nf,"qf":qf}
     if fid in _sfigata_cache and mm<=85:
@@ -910,7 +925,7 @@ def live_loop():
      sg=gh if sc["tipo"]=="HOME" else ga
      fg=ga if sc["tipo"]=="HOME" else gh
      if sg>=fg:
-      segnali_banca.append({"fid":fid,"prio":0,"label":label,"tipo":f"⚫ SFIGATA: favorita {sc['nf']} in difficolta' @{sc['qf']}","banca":f"BANCA favorita {sc['nf']} @{sc['qf']}","rischio":_banca_rischio(sc["qf"])})
+      segnali_banca.append({"fid":fid,"prio":0,"label":label,"tipo":f"⚫ SFIGATA in piedi: banca sfigata {sc['ns']} (pre-match @{sc['qs']})","banca":f"BANCA sfigata {sc['ns']}","rischio":"quota da vedere in Exchange"})
     stats=get_team_stats(fid)
     if stats=="LIMIT":
      time.sleep(3600)
