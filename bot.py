@@ -62,7 +62,7 @@ def run_banca(cid=None):
   tg(out,cid,True)
  except Exception as e:
   tg(f"Errore BANCA BETFAIR: {e}",cid,True)
-TAST={"keyboard":[[{"text":"QUOTA 1.80 SICURA 90%"},{"text":"BASKET METODO"}],[{"text":"VOLLEY"},{"text":"HOCKEY"},{"text":"PALLAMANO"}],[{"text":"STATUS"},{"text":"ACCENDI"},{"text":"SPEGNI"}],[{"text":"BANCA BETFAIR"},{"text":"TOTALE BASKET"},{"text":"TOTALE PALLAMANO"}],[{"text":"CHIUDI MENU"}]],"resize_keyboard":True}
+TAST={"keyboard":[[{"text":"BASKET METODO"}],[{"text":"VOLLEY"},{"text":"HOCKEY"},{"text":"PALLAMANO"}],[{"text":"STATUS"},{"text":"ACCENDI"},{"text":"SPEGNI"}],[{"text":"BANCA BETFAIR"},{"text":"TOTALE BASKET"},{"text":"TOTALE PALLAMANO"},{"text":"TOTALE VOLLEY"}],[{"text":"CHIUDI MENU"}]],"resize_keyboard":True}
 TAST_C={"remove_keyboard":True}
 app=Flask(__name__)
 @app.route("/")
@@ -273,76 +273,6 @@ def fixture_markets(fx):
  add("1X",p1["wx"])
  add("X2",p2["wx"])
  return mk,(label,hn,an)
-def run_quota180(cid=None):
- try:
-  tg("QUOTA 1.80 SICURA 90% - Analizzo TUTTE le partite di oggi nel mondo...",cid,True)
-  today=datetime.now(ROME).strftime("%Y-%m-%d")
-  data=api(f"https://v3.football.api-sports.io/fixtures?date={today}") or []
-  if data=="LIMIT":
-   data=[]
-  now_dt=datetime.now(ROME)
-  markets=[]
-  chk=0
-  for fx in data:
-   if fx.get("fixture",{}).get("status",{}).get("short")!="NS":
-    continue
-   try:
-    fd=fx.get("fixture",{}).get("date","").replace("Z","+00:00")
-    fdt=datetime.fromisoformat(fd).astimezone(ROME)
-   except:
-    continue
-   if fdt<now_dt:
-    continue
-   chk+=1
-   if chk>60:
-    break
-   mk,info=fixture_markets(fx)
-   if mk=="LIMIT":
-    time.sleep(60)
-    mk,info=fixture_markets(fx)
-   if mk and info:
-    for nome,p in mk:
-     markets.append((p,f"{info[0]} {info[1]} vs {info[2]} -> {nome} {p:.0f}%"))
-   time.sleep(0.3)
-  if not markets:
-   tg(f"0 mercati sopra 85% oggi. Analizzate {chk} partite",cid,True)
-   return
-  markets.sort(key=lambda x:x[0],reverse=True)
-  tickets=[]
-  cur=[]
-  cur_q=1.0
-  for p,desc in markets:
-   q=100/p
-   nq=cur_q*q
-   if nq>1.90:
-    if cur and 1.70<=cur_q<=1.90:
-     tickets.append(list(cur))
-    cur=[(p,desc)]
-    cur_q=q
-   else:
-    cur.append((p,desc))
-    cur_q=nq
-   if 1.70<=cur_q<=1.90:
-    tickets.append(list(cur))
-    cur=[]
-    cur_q=1.0
-  if cur and 1.70<=cur_q<=1.90:
-   tickets.append(list(cur))
-  if not tickets:
-   tg(f"Nessuna combinazione in quota 1.70-1.90 trovata su {len(markets)} mercati sopra 85%",cid,True)
-   return
-  out=f"QUOTA 1.80 SICURA 90% - {len(tickets)} combinazioni (da {chk} partite, {len(markets)} mercati 85%+)\n\n"
-  for i,t in enumerate(tickets,1):
-   q=1.0
-   for p,desc in t:
-    q*=100/p
-   out+=f"📋 COMBINAZIONE {i} - Quota finale {q:.2f}\n"
-   for p,desc in t:
-    out+=f"  - {desc} (quota {100/p:.2f})\n"
-   out+="\n"
-  tg(out,cid,True)
- except Exception as e:
-  tg(f"Errore Quota 1.80: {e}",cid,True)
 # --- SPORT METODO DAMIANO (API-Sports: basket, volley, hockey, pallamano) ---
 # Semplice, come chiesto da Damiano il 17/12/2026: solo pre-match.
 # Partite di oggi (24 ore su 24) con favorita handicap forte, avviso
@@ -567,6 +497,12 @@ def scan_sport(sport,force=False):
                     _lg=g.get("league",{}) or {}
                     _co=g.get("country",{}) or {}
                     _ht_register(gid,start,_co.get("name","?"),_lg.get("name","?"),home,away,_ht_total)
+            if sport=="volley":
+                _vt_total=_vt_extract_total(odds)
+                if _vt_total is not None:
+                    _lg=g.get("league",{}) or {}
+                    _co=g.get("country",{}) or {}
+                    _vt_register(gid,start,_co.get("name","?"),_lg.get("name","?"),home,away,_vt_total)
             if parsed["handicap"] is None:
                 stats["no_handicap"]+=1
                 continue
@@ -1054,6 +990,257 @@ def handball_total_loop():
         except Exception as e:
             print(e)
             time.sleep(HANDBALL_TOTAL_CHECK_SEC)
+# --- TOTALE VOLLEY A FINE SECONDO SET (dettatura Damiano 19/12/2026) ---
+# Stessa cosa della pallamano, applicata alla pallavolo su dettatura
+# di Damiano: il bot si scrive il totale punti iniziale (es. 185.5)
+# dalla scansione giornaliera gia' esistente, per TUTTE le partite di
+# volley di oggi con totale nelle API. L'handicap NON c'entra: conta
+# solo l'oscillazione enorme del totale.
+# A fine secondo set (2 set chiusi) il bot manda un messaggio con il
+# totale di partenza e quello live adesso: calato (es. 185 -> 165,
+# primi set corti e netti, partita che si allunga: valutare Over
+# basso) oppure salito (es. 185 -> 205, primi set lunghi ai vantaggi,
+# poi si chiude netta: valutare Under alto). Avviso solo se
+# l'oscillazione e' almeno 15 punti, una volta per partita, rispetta
+# SPEGNI/pausa.
+# LIMITE ONESTO: le API volley gratuite danno quote pre-match; le
+# quote totale LIVE aggiornate possono non arrivare. Il bot ricontrolla
+# in modo difensivo (odds?date= in una chiamata, fallback odds?game=
+# per max 2 partite a giro) con tetto duro di 40 chiamate live al
+# giorno per non bruciare i 100 token gratis. Se le quote live non
+# arrivano, pulsante e stato lo dicono chiaro, senza inventare linee.
+VOLLEY_TOTAL_SHIFT=15.0
+VOLLEY_TOTAL_LIVE_MAX_CALLS=40
+VOLLEY_TOTAL_CHECK_SEC=180
+_volley_total={"date":"","baseline":{},"live":{},"alerted":set(),"calls":0,"last_check":0,"live_seen":False,"last_note":""}
+_volley_total_lock=threading.Lock()
+def _vt_today():
+    return datetime.now(ROME).strftime("%Y-%m-%d")
+def _vt_reset():
+    today=_vt_today()
+    if _volley_total["date"]!=today:
+        _volley_total.update({"date":today,"baseline":{},"live":{},"alerted":set(),"calls":0,"last_check":0,"live_seen":False,"last_note":""})
+    return today
+def _vt_extract_total(data):
+    # Totale punti partita dai mercati Over/Under (no set singolo/team):
+    # mediana delle linee Over trovate sopra 100, difensivo, mai inventare.
+    vals=[]
+    if not data or data=="LIMIT" or not isinstance(data,list):
+        return None
+    for item in data:
+        if not isinstance(item,dict):
+            continue
+        for book in item.get("bookmakers",[]) or []:
+            if not isinstance(book,dict):
+                continue
+            for bet in book.get("bets",[]) or []:
+                if not isinstance(bet,dict):
+                    continue
+                name=str(bet.get("name","")).lower()
+                if any(k in name for k in ("quarter","half","period","team","handicap","spread")):
+                    continue
+                if "set" in name and "total" not in name:
+                    continue
+                if not any(k in name for k in ("over/under","total points","total","points total")):
+                    continue
+                for v in bet.get("values",[]) or []:
+                    if not isinstance(v,dict):
+                        continue
+                    val=str(v.get("value",""))
+                    if "over" in val.lower():
+                        num=_s_num(val)
+                        if num is not None and num>100:
+                            vals.append(num)
+    if not vals:
+        return None
+    vals.sort()
+    return vals[len(vals)//2]
+def _vt_register(gid,start,country,league,home,away,total):
+    if gid is None or total is None:
+        return
+    with _volley_total_lock:
+        _vt_reset()
+        if gid not in _volley_total["baseline"]:
+            _volley_total["baseline"][gid]={"id":gid,"start":start,"country":country,"league":league,"home":home,"away":away,"total0":float(total)}
+def _vt_live_info(g):
+    # Set vinti e parziali difensivi dalla risposta games?live=all.
+    st=g.get("status",{}) or {}
+    short=str(st.get("short","")).upper()
+    sc=g.get("scores",{}) or {}
+    def _side(side):
+        d=sc.get(side,{}) or {}
+        return d if isinstance(d,dict) else {}
+    home_d,away_d=_side("home"),_side("away")
+    sets_home=home_d.get("total")
+    sets_away=away_d.get("total")
+    # Set chiusi: conta i parziali con punti registrati (set_1, set_2...).
+    closed=0
+    partials=[]
+    for i in range(1,6):
+        ph=home_d.get(f"set_{i}")
+        pa=away_d.get(f"set_{i}")
+        if ph is not None and pa is not None:
+            partials.append(f"{ph}-{pa}")
+            if max(ph,pa)>=25 and abs(ph-pa)>=2:
+                closed+=1
+            elif i==5 and max(ph,pa)>=15 and abs(ph-pa)>=2:
+                closed+=1
+    label=f"fine {closed}° set" if closed else (short or "live")
+    return {"period":label,"sets_home":sets_home,"sets_away":sets_away,"closed_sets":closed,"partials":partials,"status":short}
+def _vt_fmt(entry,live=None):
+    base=f"🏐 [{entry['country']} - {entry['league']}] {entry['home']} vs {entry['away']}"
+    if live and live.get("total_now") is not None:
+        shift=live["total_now"]-entry["total0"]
+        segno="+" if shift>0 else ""
+        score=""
+        if live.get("sets_home") is not None and live.get("sets_away") is not None:
+            score=f" | set {live['sets_home']}-{live['sets_away']}"
+        if live.get("partials"):
+            score+=" ("+", ".join(live["partials"])+")"
+        riga="👉 Totale calato: valutare Over basso in schedina, la partita si allunga" if shift<0 else "👉 Totale salito: valutare Under alto in schedina, poi si chiude netta"
+        return (base+chr(10)+f"{live.get('period','live')}{score} | totale iniziale {entry['total0']:.1f} -> adesso {live['total_now']:.1f} (oscillazione {segno}{shift:.1f})"+chr(10)+riga)
+    return base+f" - {entry['start'].strftime('%H:%M')} | totale iniziale {entry['total0']:.1f}"
+def _vt_check_live():
+    # Un giro di controllo: avviso solo a fine secondo set (2 set
+    # chiusi) e solo con oscillazione enorme, almeno 15 punti su/giu'.
+    cfg=SPORTS["volley"]
+    with _volley_total_lock:
+        _vt_reset()
+        baseline=dict(_volley_total["baseline"])
+    if not baseline:
+        scan_sport("volley")
+        with _volley_total_lock:
+            baseline=dict(_volley_total["baseline"])
+    if not baseline:
+        with _volley_total_lock:
+            _volley_total["last_note"]="nessuna linea totale pre-match registrata oggi dalle API"
+        return 0
+    now_dt=datetime.now(ROME)
+    in_window={gid:e for gid,e in baseline.items() if e["start"]+timedelta(minutes=25)<=now_dt<=e["start"]+timedelta(minutes=150)}
+    if not in_window:
+        return 0
+    with _volley_total_lock:
+        if _volley_total["calls"]>=VOLLEY_TOTAL_LIVE_MAX_CALLS:
+            _volley_total["last_note"]=f"tetto {VOLLEY_TOTAL_LIVE_MAX_CALLS} chiamate live/giorno raggiunto, stop controlli fino a domani"
+            return 0
+        _volley_total["calls"]+=1
+        _volley_total["last_check"]=time.time()
+    live_games=api_sport(cfg,"/games?live=all")
+    info_by_id={}
+    if isinstance(live_games,list):
+        for g in live_games:
+            if isinstance(g,dict) and g.get("id") in in_window:
+                info_by_id[g["id"]]=_vt_live_info(g)
+    # Solo partite con esattamente 2 set chiusi. Se i parziali non
+    # arrivano dalle API, niente avviso: mai inventare il momento.
+    two_sets={gid:info for gid,info in info_by_id.items() if info.get("closed_sets")==2}
+    if not two_sets:
+        return 0
+    totals={}
+    with _volley_total_lock:
+        can_call=_volley_total["calls"]<VOLLEY_TOTAL_LIVE_MAX_CALLS
+        if can_call:
+            _volley_total["calls"]+=1
+    if can_call:
+        data=api_sport(cfg,f"/odds?date={_vt_today()}&timezone=Europe/Rome&page=1")
+        if isinstance(data,list):
+            for item in data:
+                if not isinstance(item,dict):
+                    continue
+                gid=(item.get("game",{}) or {}).get("id") or item.get("id")
+                if gid in two_sets and item.get("bookmakers"):
+                    t=_vt_extract_total([item])
+                    if t is not None:
+                        totals[gid]=t
+    if not totals:
+        for gid in list(two_sets)[:2]:
+            with _volley_total_lock:
+                if _volley_total["calls"]>=VOLLEY_TOTAL_LIVE_MAX_CALLS:
+                    break
+                _volley_total["calls"]+=1
+            odds=api_sport(cfg,f"/odds?game={gid}")
+            if odds=="LIMIT":
+                with _volley_total_lock:
+                    _volley_total["last_note"]="limite token API raggiunto sulle quote volley"
+                break
+            t=_vt_extract_total(odds)
+            if t is not None:
+                totals[gid]=t
+            time.sleep(0.15)
+    sent=0
+    with _volley_total_lock:
+        for gid,t in totals.items():
+            if abs(t-in_window[gid]["total0"])>=0.5:
+                _volley_total["live_seen"]=True
+        if totals and not _volley_total["live_seen"]:
+            _volley_total["last_note"]="le API rimandano la linea pre-match invariata: quote totale live non arrivano (finora)"
+        elif not totals:
+            _volley_total["last_note"]="quote totale live non arrivate dalle API a fine secondo set"
+    for gid,t in totals.items():
+        entry=in_window[gid]
+        info=two_sets.get(gid,{"period":"fine 2° set","sets_home":None,"sets_away":None,"partials":[]})
+        live=dict(info)
+        live["total_now"]=float(t)
+        live["updated"]=now_dt.strftime("%H:%M")
+        with _volley_total_lock:
+            _volley_total["live"][gid]=live
+        shift=float(t)-entry["total0"]
+        if abs(shift)<VOLLEY_TOTAL_SHIFT:
+            continue
+        direction="giu" if shift<0 else "su"
+        key=(_vt_today(),gid,direction)
+        with _volley_total_lock:
+            if key in _volley_total["alerted"]:
+                continue
+            _volley_total["alerted"].add(key)
+        freccia="⬇️" if shift<0 else "⬆️"
+        tg(f"{freccia} TOTALE VOLLEY FINE SECONDO SET {direction.upper()} {abs(shift):.1f} punti"+chr(10)+_vt_fmt(entry,live)+chr(10)+"Oscillazione enorme dall'inizio, gioca in contrario. Il bot non punta: vai tu in schedina, quota vera da vedere li'.")
+        sent+=1
+    return sent
+def run_volley_total(cid=None):
+    try:
+        scan_sport("volley")
+        with _volley_total_lock:
+            _vt_reset()
+            baseline=dict(_volley_total["baseline"])
+            live=dict(_volley_total["live"])
+            calls=_volley_total["calls"]
+            live_seen=_volley_total["live_seen"]
+            note=_volley_total["last_note"]
+        if not baseline:
+            tg("🏐 TOTALE VOLLEY: nessuna linea totale pre-match registrata oggi dalle API (quote totale non arrivate nella scansione giornaliera). Senza totale iniziale il controllo fine secondo set non puo' partire.",cid,True)
+            return
+        entries=sorted(baseline.values(),key=lambda e:e["start"])
+        out=f"🏐 TOTALE VOLLEY - controllo fine secondo set, oscillazione 15+ punti su/giu' | {len(entries)} totali iniziali registrati oggi"+chr(10)+chr(10)
+        shown=0
+        for e in entries:
+            lv=live.get(e["id"])
+            if lv and lv.get("total_now") is not None and abs(lv["total_now"]-e["total0"])>=1:
+                out+=_vt_fmt(e,lv)+chr(10)+chr(10)
+                shown+=1
+        if not shown:
+            out+="Nessuna oscillazione live da mostrare adesso. Prossimi totali registrati:"+chr(10)
+            now_dt=datetime.now(ROME)
+            nxt=[e for e in entries if e["start"]>=now_dt-timedelta(minutes=150)][:8]
+            for e in nxt:
+                out+=_vt_fmt(e)+chr(10)
+        out+=chr(10)+f"Controlli live API oggi: {calls}/{VOLLEY_TOTAL_LIVE_MAX_CALLS} chiamate (tetto per i 100 token gratis)."
+        if not live_seen:
+            out+=chr(10)+"⚠️ Quote totale live non ancora arrivate dalle API: se restano ferme sul totale pre-match, il bot lo dice e non inventa oscillazioni."
+            if note:
+                out+=chr(10)+f"({note})"
+        tg(out,cid,True)
+    except Exception as e:
+        tg(f"Errore TOTALE VOLLEY: {e}",cid,True)
+def volley_total_loop():
+    while True:
+        try:
+            if not is_paused:
+                _vt_check_live()
+            time.sleep(VOLLEY_TOTAL_CHECK_SEC)
+        except Exception as e:
+            print(e)
+            time.sleep(VOLLEY_TOTAL_CHECK_SEC)
 def fmt_sport(c):
     cfg=SPORTS[c["sport"]]
     ora=c["start"].strftime("%H:%M")
@@ -1264,16 +1451,16 @@ def poll():
       tg("BOT V56 SLIM ATTIVO - ZERO FILTRI - TUTTO IL MONDO 24H",cid,True)
       continue
      if "status" in low:
-      tg("STATUS V68 - QUOTA 1.80 + BASKET/VOLLEY/HOCKEY/PALLAMANO (pre-match, handicap forte, avviso 20 min prima, 24H) + TOTALE BASKET live filtro 10 punti su/giu (max 60 chiamate live/giorno) + TOTALE PALLAMANO fine primo tempo, oscillazione 7+ gol su/giu, handicap non conta (max 40 chiamate live/giorno, quote live API non garantite) + LIVE 24H + BANCA BETFAIR (solo avvisi, il bot non punta) OK",cid)
+      tg("STATUS V70 - BASKET/VOLLEY/HOCKEY/PALLAMANO (pre-match, handicap forte, avviso 20 min prima, 24H) + TOTALE BASKET live filtro 10 punti su/giu (max 60 chiamate live/giorno) + TOTALE PALLAMANO fine primo tempo, oscillazione 7+ gol su/giu (max 40 chiamate live/giorno) + TOTALE VOLLEY fine secondo set, oscillazione 15+ punti su/giu, handicap non conta (max 40 chiamate live/giorno, quote live API non garantite) + LIVE 24H + BANCA BETFAIR (solo avvisi, il bot non punta) OK",cid)
       continue
      if "banca" in low or "betfair" in low:
       run_banca(cid)
       continue
-     if "quota" in low or "1.80" in low:
-      run_quota180(cid)
-      continue
      if "totale" in low and ("pallamano" in low or "handball" in low):
       run_handball_total(cid)
+      continue
+     if "totale" in low and ("volley" in low or "pallavolo" in low):
+      run_volley_total(cid)
       continue
      if "totale" in low:
       run_basket_total(cid)
@@ -1301,5 +1488,6 @@ if _LOCK:
  threading.Thread(target=sport_alert_loop,daemon=True).start()
  threading.Thread(target=basket_total_loop,daemon=True).start()
  threading.Thread(target=handball_total_loop,daemon=True).start()
+ threading.Thread(target=volley_total_loop,daemon=True).start()
 if __name__=="__main__":
  app.run(host="0.0.0.0",port=int(os.environ.get("PORT",10000)),use_reloader=False)
