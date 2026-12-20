@@ -1301,8 +1301,11 @@ def sport_alert_loop():
             print(e)
             time.sleep(300)
 
-# --- ROSSO PRIMA DEL 60' (dettatura Damiano 20/12/2026) ---
+# --- ROSSO PRIMA DEL 60' (dettatura Damiano 20/12/2026, v72) ---
 # Qualsiasi rosso, qualsiasi partita live, solo entro il 60'.
+# Compreso il secondo giallo (detail "Second Yellow card"): anche
+# quello lascia la squadra in 10. Ogni espulsione avvisa una volta,
+# anche la seconda della stessa squadra (in 9).
 # I rossi si leggono dagli eventi gia' dentro la risposta live
 # (fixtures?live=all): zero chiamate API extra, zero token.
 # Se l'API non manda gli eventi, il bot non inventa niente.
@@ -1315,15 +1318,15 @@ def _controlla_rosso(g,mm,label):
    if ev.get("type")!="Card":
     continue
    det=str(ev.get("detail") or "")
-   if "Red" not in det:
+   if "Red" not in det and "Second Yellow" not in det:
     continue
    squadra=(ev.get("team") or {}).get("name","?")
-   key=(fid,squadra)
+   giocatore=(ev.get("player") or {}).get("name") or ""
+   min_ev=(ev.get("time") or {}).get("elapsed")
+   key=(fid,squadra,giocatore,min_ev)
    if key in av_rosso:
     continue
    av_rosso.add(key)
-   giocatore=(ev.get("player") or {}).get("name") or ""
-   min_ev=(ev.get("time") or {}).get("elapsed")
    riga=f"🟥 ROSSO {label}\n{squadra} in 10"
    if giocatore:
     riga+=f" - {giocatore}"
@@ -1485,7 +1488,7 @@ def poll():
       tg("BOT V56 SLIM ATTIVO - ZERO FILTRI - TUTTO IL MONDO 24H",cid,True)
       continue
      if "status" in low:
-      tg("STATUS V71 - ROSSO prima del 60' qualsiasi partita live + BASKET/VOLLEY/HOCKEY/PALLAMANO (pre-match, handicap forte, avviso 20 min prima, 24H) + TOTALE BASKET live filtro 10 punti su/giu (max 60 chiamate live/giorno) + TOTALE PALLAMANO fine primo tempo, oscillazione 7+ gol su/giu (max 40 chiamate live/giorno) + TOTALE VOLLEY fine secondo set, oscillazione 15+ punti su/giu, handicap non conta (max 40 chiamate live/giorno, quote live API non garantite) + LIVE 24H + BANCA BETFAIR (solo avvisi, il bot non punta) OK",cid)
+      tg("STATUS V72 - ROSSO prima del 60' qualsiasi partita live + BASKET/VOLLEY/HOCKEY/PALLAMANO (pre-match, handicap forte, avviso 20 min prima, 24H) + TOTALE BASKET live filtro 10 punti su/giu (max 60 chiamate live/giorno) + TOTALE PALLAMANO fine primo tempo, oscillazione 7+ gol su/giu (max 40 chiamate live/giorno) + TOTALE VOLLEY fine secondo set, oscillazione 15+ punti su/giu, handicap non conta (max 40 chiamate live/giorno, quote live API non garantite) + LIVE 24H + BANCA BETFAIR (solo avvisi, il bot non punta) OK",cid)
       continue
      if "banca" in low or "betfair" in low:
       run_banca(cid)
