@@ -652,8 +652,9 @@ def scan_sport(sport,force=False,progress=None):
 # dalle API. Il bot ricontrolla in modo difensivo (odds?date= in una
 # chiamata, fallback odds?game= per max 2 partite a giro) con tetto
 # duro di 500 chiamate live al giorno, dentro i 7500 token basket.
-# Se le quote live non arrivano,
-# pulsante e stato lo dicono chiaro, senza inventare linee.
+# Se le quote live non arrivano: proiezione da punteggio primo
+# tempo x2 (dettatura 26/12, Bundesliga 120 punti HT vs 185.5),
+# etichettata come proiezione, quota vera in schedina.
 BASKET_TOTAL_SHIFT=8.0  # dettatura 26/12: 8 punti (non 10)
 BASKET_TOTAL_LIVE_MAX_CALLS=2500  # budget basket 7500 token/giorno: scansione ~124 + live
 BASKET_TOTAL_CHECK_SEC=120
@@ -729,7 +730,35 @@ def _bt_live_info(g):
     label_q={"Q1":"1° quarto","Q2":"2° quarto","Q3":"3° quarto","Q4":"4° quarto","OT":"supplementare","HT":"intervallo"}.get(short,short or "live")
     if timer not in (None,""):
         label_q+=f" {timer}'"
-    return {"quarter":label_q,"score_home":_tot("home"),"score_away":_tot("away"),"status":short}
+    def _q(side,n):
+        d=sc.get(side,{}) or {}
+        if not isinstance(d,dict):
+            return None
+        for k in (f"quarter_{n}",f"quarter{n}",f"q{n}",f"period_{n}"):
+            v=d.get(k)
+            if v is not None:
+                try:
+                    return float(v)
+                except Exception:
+                    return None
+        return None
+    # Punti primo tempo (Q1+Q2): a HT e' il punteggio totale, in
+    # Q3/Q4 servono i parziali quarti, altrimenti non si proietta.
+    ht_points=None
+    q1h,q1a,q2h,q2a=_q("home",1),_q("away",1),_q("home",2),_q("away",2)
+    if None not in (q1h,q1a,q2h,q2a):
+        ht_points=q1h+q1a+q2h+q2a
+    elif short=="HT" and _tot("home") is not None and _tot("away") is not None:
+        ht_points=float(_tot("home"))+float(_tot("away"))
+    return {"quarter":label_q,"score_home":_tot("home"),"score_away":_tot("away"),"status":short,"ht_points":ht_points}
+def _bt_projection(entry,info):
+    # Proiezione da punteggio: punti primo tempo x2 contro linea
+    # iniziale pre-match. Ritorna (proiettato, scostamento) o None.
+    ht=(info or {}).get("ht_points")
+    if ht is None:
+        return None
+    projected=float(ht)*2
+    return projected,projected-entry["total0"]
 def _bt_fmt(entry,live=None):
     base=f"🏀 [{entry['country']} - {entry['league']}] {entry['home']} vs {entry['away']}"
     if live and live.get("total_now") is not None:
@@ -740,6 +769,14 @@ def _bt_fmt(entry,live=None):
             score=f" | punteggio {live['score_home']}-{live['score_away']}"
         riga="👉 Totale sceso: valutare Over basso in schedina" if shift<0 else "👉 Totale salito: valutare Under alto in schedina"
         return (base+chr(10)+f"{live.get('quarter','live')}{score} | linea iniziale {entry['total0']:.1f} -> adesso {live['total_now']:.1f} (scostamento {segno}{shift:.1f})"+chr(10)+riga)
+    if live and live.get("projected") is not None:
+        shift=live["projected"]-entry["total0"]
+        segno="+" if shift>0 else ""
+        score=""
+        if live.get("score_home") is not None and live.get("score_away") is not None:
+            score=f" | punteggio {live['score_home']}-{live['score_away']}"
+        riga="👉 Proiezione giu': valutare Over basso in schedina" if shift<0 else "👉 Proiezione su: valutare Under alto in schedina"
+        return (base+chr(10)+f"{live.get('quarter','live')}{score} | primo tempo {live.get('ht_points',0):.0f} punti | linea iniziale {entry['total0']:.1f} -> proiezione {live['projected']:.1f} (scostamento {segno}{shift:.1f})"+chr(10)+riga)
     return base+f" - {entry['start'].strftime('%H:%M')} | linea iniziale {entry['total0']:.1f}"
 def _bt_check_live():
     # Giro ogni 120s: registra totale live in Q2/HT/Q3/Q4, avvisa una
@@ -845,6 +882,41 @@ def _bt_check_live():
         freccia="⬇️" if shift<0 else "⬆️"
         tg(f"{freccia} REPORT TOTALE BASKET LIVE {direction.upper()} {abs(shift):.1f} punti"+chr(10)+_bt_fmt(entry,live)+chr(10)+"Filtro Damiano: totale mosso di 8+ punti dal pre-match, valuta al contrario. Il bot non punta: vai tu in schedina.")
         sent+=1
+    # Proiezione da punteggio (26/12 Bundesliga: primo tempo 120 punti,
+    # partenza 185.5, totale live API mai arrivato): se il totale live
+    # API manca o resta fermo sulla linea pre-match, proietta primo
+    # tempo x2 e avvisa al contrario con shift>=8, una volta/direzione.
+    for gid in gids:
+        entry=in_window[gid]
+        info=info_by_id[gid]
+        if info.get("status") not in ("HT","Q3","Q4"):
+            continue
+        odds_t=totals.get(gid)
+        if odds_t is not None and abs(odds_t-entry["total0"])>=0.5:
+            continue  # totale live API arrivato: vale l'avviso quote sopra
+        proj=_bt_projection(entry,info)
+        if proj is None:
+            continue
+        projected,shift=proj
+        live=dict(info)
+        live["projected"]=projected
+        live["updated"]=now_dt.strftime("%H:%M:%S")
+        with _basket_total_lock:
+            prev=_basket_total["live"].get(gid,{})
+            if prev.get("total_now") is not None:
+                live["total_now"]=prev["total_now"]
+            _basket_total["live"][gid]=live
+        if abs(shift)<BASKET_TOTAL_SHIFT:
+            continue
+        direction="giu" if shift<0 else "su"
+        key=("proj",_bt_today(),gid,direction)
+        with _basket_total_lock:
+            if key in _basket_total["alerted"]:
+                continue
+            _basket_total["alerted"].add(key)
+        freccia="⬇️" if shift<0 else "⬆️"
+        tg(f"{freccia} REPORT BASKET PROIEZIONE {direction.upper()} {abs(shift):.1f} punti"+chr(10)+_bt_fmt(entry,live)+chr(10)+"⚠️ Proiezione da punteggio (primo tempo x2), totale live API non arrivato: quota vera da vedere in schedina. Filtro Damiano: valuta al contrario, c'e' sempre un limite. Il bot non punta.")
+        sent+=1
     return sent
 def run_basket_total(cid=None):
     try:
@@ -868,11 +940,13 @@ def run_basket_total(cid=None):
         recent=[]
         for e in entries:
             lv=live.get(e["id"])
-            if lv and lv.get("total_now") is not None:
+            if lv and lv.get("total_now") is not None and abs(lv["total_now"]-e["total0"])>=0.5:
                 recent.append((abs(lv["total_now"]-e["total0"]),e,lv))
+            elif lv and lv.get("projected") is not None:
+                recent.append((abs(lv["projected"]-e["total0"]),e,lv))
         recent.sort(key=lambda x:-x[0])
         if recent:
-            out+="Ultimi totali live letti (scostamento dal pre-match):"+chr(10)
+            out+="Ultimi totali live/proiezioni da punteggio (scostamento dal pre-match):"+chr(10)
             for _,e,lv in recent[:12]:
                 out+=_bt_fmt(e,lv)+chr(10)+f"aggiornato {lv.get('updated','?')}"+chr(10)+chr(10)
         else:
