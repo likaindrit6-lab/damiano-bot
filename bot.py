@@ -655,8 +655,8 @@ def scan_sport(sport,force=False,progress=None):
 # Se le quote live non arrivano,
 # pulsante e stato lo dicono chiaro, senza inventare linee.
 BASKET_TOTAL_SHIFT=8.0  # dettatura 26/12: 8 punti (non 10)
-BASKET_TOTAL_LIVE_MAX_CALLS=500  # budget basket 7500 token/giorno
-BASKET_TOTAL_CHECK_SEC=180
+BASKET_TOTAL_LIVE_MAX_CALLS=2500  # budget basket 7500 token/giorno: scansione ~124 + live
+BASKET_TOTAL_CHECK_SEC=120
 _basket_total={"date":"","baseline":{},"live":{},"alerted":set(),"q3_seen":set(),"calls":0,"last_check":0,"live_seen":False,"last_note":""}
 _basket_total_lock=threading.Lock()
 def _bt_today():
@@ -693,11 +693,21 @@ def _bt_extract_total(data):
                     if "over" in val.lower():
                         num=_s_num(val)
                         if num is not None and num>80:
-                            vals.append(num)
+                            try:
+                                odd=float(v.get("odd"))
+                            except Exception:
+                                odd=None
+                            vals.append((num,odd))
     if not vals:
         return None
-    vals.sort()
-    return vals[len(vals)//2]
+    with_odd=[x for x in vals if x[1] and 1.01<x[1]<3.0]
+    if with_odd:
+        # Linea principale: quota Over piu' vicina a 1.90 (le alternative
+        # basse/alte hanno quote lontane e falsano lo scostamento).
+        with_odd.sort(key=lambda x:(abs(x[1]-1.90),x[0]))
+        return with_odd[0][0]
+    nums=sorted(x[0] for x in vals)
+    return nums[len(nums)//2]
 def _bt_register(gid,start,country,league,home,away,total):
     if gid is None or total is None:
         return
@@ -732,14 +742,15 @@ def _bt_fmt(entry,live=None):
         return (base+chr(10)+f"{live.get('quarter','live')}{score} | linea iniziale {entry['total0']:.1f} -> adesso {live['total_now']:.1f} (scostamento {segno}{shift:.1f})"+chr(10)+riga)
     return base+f" - {entry['start'].strftime('%H:%M')} | linea iniziale {entry['total0']:.1f}"
 def _bt_check_live():
-    # Un giro di controllo live. Ritorna numero avvisi mandati.
+    # Giro ogni 120s: registra totale live in Q2/HT/Q3/Q4, avvisa una
+    # volta per direzione da fine primo tempo (HT in poi) se shift>=8.
+    # Quote per partita in parallelo (niente odds?date pagina 1 che
+    # perdeva le partite oltre la prima pagina / fallback max 2).
     cfg=SPORTS["basket"]
     with _basket_total_lock:
         _bt_reset()
         baseline=dict(_basket_total["baseline"])
     if not baseline:
-        # Popola dalla scansione giornaliera (cache: niente chiamate extra
-        # se il giro del giorno e' gia' stato fatto).
         scan_sport("basket")
         with _basket_total_lock:
             baseline=dict(_basket_total["baseline"])
@@ -748,105 +759,100 @@ def _bt_check_live():
             _basket_total["last_note"]="nessuna linea totale pre-match registrata oggi dalle API"
         return 0
     now_dt=datetime.now(ROME)
-    in_window={gid:e for gid,e in baseline.items() if e["start"]-timedelta(minutes=5)<=now_dt<=e["start"]+timedelta(minutes=170)}
+    in_window={gid:e for gid,e in baseline.items() if e["start"]-timedelta(minutes=10)<=now_dt<=e["start"]+timedelta(minutes=210)}
     if not in_window:
         return 0
     with _basket_total_lock:
         if _basket_total["calls"]>=BASKET_TOTAL_LIVE_MAX_CALLS:
-            _basket_total["last_note"]=f"tetto {BASKET_TOTAL_LIVE_MAX_CALLS} chiamate live/giorno raggiunto, stop controlli fino a domani"
+            _basket_total["last_note"]=f"tetto {BASKET_TOTAL_LIVE_MAX_CALLS} chiamate live/giorno raggiunto"
             return 0
         _basket_total["calls"]+=1
         _basket_total["last_check"]=time.time()
     live_games=api_sport(cfg,"/games?live=all")
+    if live_games=="LIMIT":
+        with _basket_total_lock:
+            _basket_total["last_note"]="limite token API raggiunto (games live)"
+        return 0
     info_by_id={}
+    live_no_baseline=0
     if isinstance(live_games,list):
         for g in live_games:
-            if isinstance(g,dict) and g.get("id") in in_window:
-                info_by_id[g["id"]]=_bt_live_info(g)
-    # Report solo fine primo tempo: intervallo (HT) o prima osservazione
-    # di inizio 3° quarto (Q3). Fuori da li' niente quote, niente report.
-    eligible={}
-    with _basket_total_lock:
-        for gid,info in info_by_id.items():
-            if info.get("status")=="HT":
-                eligible[gid]=info
-            elif info.get("status")=="Q3" and gid not in _basket_total["q3_seen"]:
-                _basket_total["q3_seen"].add(gid)
-                eligible[gid]=info
-    if not eligible:
+            if not isinstance(g,dict):
+                continue
+            info=_bt_live_info(g)
+            if info.get("status") not in ("Q2","HT","Q3","Q4"):
+                continue
+            if g.get("id") in in_window:
+                info_by_id[g["id"]]=info
+            else:
+                live_no_baseline+=1
+    if not info_by_id:
+        with _basket_total_lock:
+            _basket_total["last_note"]=f"nessuna partita registrata in Q2/HT/Q3/Q4 adesso ({live_no_baseline} live senza linea iniziale registrata)"
         return 0
-    info_by_id=eligible
-    in_window={gid:in_window[gid] for gid in eligible}
-    # Quote: prima una sola chiamata odds?date= per tutte, fallback singolo.
-    totals={}
+    # Prenota chiamate quote per TUTTE le partite in finestra, parallele.
+    gids=sorted(info_by_id,key=lambda gid:in_window[gid]["start"])
     with _basket_total_lock:
-        can_call=_basket_total["calls"]<BASKET_TOTAL_LIVE_MAX_CALLS
-        if can_call:
-            _basket_total["calls"]+=1
-    if can_call:
-        # Una sola chiamata contata nel tetto (niente pagine extra).
-        data=api_sport(cfg,f"/odds?date={_bt_today()}&timezone=Europe/Rome&page=1")
-        if isinstance(data,list):
-            for item in data:
-                if not isinstance(item,dict):
-                    continue
-                gid=(item.get("game",{}) or {}).get("id") or item.get("id")
-                if gid in in_window and item.get("bookmakers"):
-                    t=_bt_extract_total([item])
-                    if t is not None:
-                        totals[gid]=t
-    if not totals:
-        # Fallback difensivo: max 2 partite a giro, contate nel tetto.
-        for gid in list(in_window)[:2]:
-            with _basket_total_lock:
-                if _basket_total["calls"]>=BASKET_TOTAL_LIVE_MAX_CALLS:
-                    break
-                _basket_total["calls"]+=1
-            odds=api_sport(cfg,f"/odds?game={gid}")
-            if odds=="LIMIT":
-                with _basket_total_lock:
-                    _basket_total["last_note"]="limite token API raggiunto sulle quote basket"
-                break
-            t=_bt_extract_total(odds)
-            if t is not None:
-                totals[gid]=t
-            time.sleep(0.15)
+        room=max(0,BASKET_TOTAL_LIVE_MAX_CALLS-_basket_total["calls"])
+        gids=gids[:room]
+        _basket_total["calls"]+=len(gids)
+    if not gids:
+        return 0
+    with ThreadPoolExecutor(max_workers=8) as ex:
+        odds_list=list(ex.map(lambda gid: api_sport(cfg,f"/odds?game={gid}"),gids))
+    totals={}
+    limit=False
+    for gid,odds in zip(gids,odds_list):
+        if odds=="LIMIT":
+            limit=True
+            continue
+        t=_bt_extract_total(odds)
+        if t is not None:
+            totals[gid]=float(t)
     sent=0
     with _basket_total_lock:
-        # "Live visto" solo se una linea in partita differisce davvero
-        # dalla pre-match: se le API rimandano sempre la stessa linea,
-        # vuol dire che le quote live non arrivano e va detto chiaro.
         for gid,t in totals.items():
             if abs(t-in_window[gid]["total0"])>=0.5:
                 _basket_total["live_seen"]=True
-        if totals and not _basket_total["live_seen"]:
-            _basket_total["last_note"]="le API rimandano la linea pre-match invariata: quote totale live non arrivano (finora)"
+        if limit:
+            _basket_total["last_note"]="limite token API raggiunto sulle quote basket"
+        elif totals and not _basket_total["live_seen"]:
+            _basket_total["last_note"]="API rimanda linea pre-match invariata: totale live non aggiornato"
         elif not totals:
-            _basket_total["last_note"]="quote totale live non arrivate dalle API in questo giro"
+            _basket_total["last_note"]=f"quote totale live non arrivate per {len(gids)} partite in Q2/HT/Q3/Q4"
+        else:
+            _basket_total["last_note"]=f"ultimo giro {now_dt.strftime('%H:%M:%S')}: {len(totals)}/{len(gids)} totali live letti, {live_no_baseline} live senza linea iniziale"
     for gid,t in totals.items():
         entry=in_window[gid]
-        info=info_by_id.get(gid,{"quarter":"live","score_home":None,"score_away":None})
+        info=info_by_id[gid]
         live=dict(info)
-        live["total_now"]=float(t)
-        live["updated"]=now_dt.strftime("%H:%M")
+        live["total_now"]=t
+        live["updated"]=now_dt.strftime("%H:%M:%S")
         with _basket_total_lock:
             _basket_total["live"][gid]=live
-        shift=float(t)-entry["total0"]
+        shift=t-entry["total0"]
+        # Avviso solo da fine primo tempo in poi; Q2 solo registrazione.
+        if info.get("status") not in ("HT","Q3","Q4"):
+            continue
         if abs(shift)<BASKET_TOTAL_SHIFT:
             continue
         direction="giu" if shift<0 else "su"
-        key=(_bt_today(),gid)  # una volta per partita
+        key=(_bt_today(),gid,direction)  # una volta per direzione
         with _basket_total_lock:
             if key in _basket_total["alerted"]:
                 continue
             _basket_total["alerted"].add(key)
         freccia="⬇️" if shift<0 else "⬆️"
-        tg(f"{freccia} REPORT TOTALE BASKET FINE PRIMO TEMPO {direction.upper()} {abs(shift):.1f} punti"+chr(10)+_bt_fmt(entry,live)+chr(10)+"Filtro Damiano: totale mosso di 8+ punti dal pre-match, valuta al contrario. Il bot non punta: vai tu in schedina.")
+        tg(f"{freccia} REPORT TOTALE BASKET LIVE {direction.upper()} {abs(shift):.1f} punti"+chr(10)+_bt_fmt(entry,live)+chr(10)+"Filtro Damiano: totale mosso di 8+ punti dal pre-match, valuta al contrario. Il bot non punta: vai tu in schedina.")
         sent+=1
     return sent
 def run_basket_total(cid=None):
     try:
         scan_sport("basket")
+        try:
+            _bt_check_live()  # diagnostica fresca al pulsante
+        except Exception:
+            pass
         with _basket_total_lock:
             _bt_reset()
             baseline=dict(_basket_total["baseline"])
@@ -858,24 +864,28 @@ def run_basket_total(cid=None):
             tg("🏀 TOTALE BASKET: nessuna linea totale pre-match registrata oggi dalle API (quote totale non arrivate nella scansione giornaliera). Senza linea iniziale il filtro 8 punti non puo' partire.",cid,True)
             return
         entries=sorted(baseline.values(),key=lambda e:e["start"])
-        out=f"🏀 TOTALE BASKET - report fine primo tempo, filtro 8 punti su/giu' | {len(entries)} linee iniziali registrate oggi"+chr(10)+chr(10)
-        shown=0
+        out=f"🏀 TOTALE BASKET - controllo ogni 2 min Q2/HT/Q3, avviso 8+ punti da fine primo tempo | {len(entries)} linee iniziali registrate oggi"+chr(10)+chr(10)
+        recent=[]
         for e in entries:
             lv=live.get(e["id"])
-            if lv and lv.get("total_now") is not None and abs(lv["total_now"]-e["total0"])>=1:
-                out+=_bt_fmt(e,lv)+chr(10)+chr(10)
-                shown+=1
-        if not shown:
-            out+="Nessuno scostamento live da mostrare adesso. Prossime linee registrate:"+chr(10)
+            if lv and lv.get("total_now") is not None:
+                recent.append((abs(lv["total_now"]-e["total0"]),e,lv))
+        recent.sort(key=lambda x:-x[0])
+        if recent:
+            out+="Ultimi totali live letti (scostamento dal pre-match):"+chr(10)
+            for _,e,lv in recent[:12]:
+                out+=_bt_fmt(e,lv)+chr(10)+f"aggiornato {lv.get('updated','?')}"+chr(10)+chr(10)
+        else:
+            out+="Nessun totale live letto finora. Prossime linee registrate:"+chr(10)
             now_dt=datetime.now(ROME)
-            nxt=[e for e in entries if e["start"]>=now_dt-timedelta(minutes=170)][:8]
+            nxt=[e for e in entries if e["start"]>=now_dt-timedelta(minutes=210)][:8]
             for e in nxt:
                 out+=_bt_fmt(e)+chr(10)
         out+=chr(10)+f"Controlli live API oggi: {calls}/{BASKET_TOTAL_LIVE_MAX_CALLS} chiamate (budget basket 7500 token/giorno)."
+        if note:
+            out+=chr(10)+f"Diagnostica: {note}"
         if not live_seen:
             out+=chr(10)+"⚠️ Quote totale live non ancora arrivate dalle API: se restano ferme sulla linea pre-match, il bot lo dice e non inventa scostamenti."
-            if note:
-                out+=chr(10)+f"({note})"
         tg(out,cid,True)
     except Exception as e:
         tg(f"Errore TOTALE BASKET: {e}",cid,True)
@@ -1657,7 +1667,7 @@ def poll():
       tg("BOT V56 SLIM ATTIVO - ZERO FILTRI - TUTTO IL MONDO 24H",cid,True)
       continue
      if "status" in low:
-      tg("STATUS V73 - ROSSO prima del 60' qualsiasi partita live + BASKET/VOLLEY/HOCKEY/PALLAMANO (pre-match, handicap forte, avviso 20 min prima, 24H) + BASKET pre-match handicap -10 in su ordinato per orario con Q1 e totale finale ultimi 5 testa a testa + medie + differenza col totale di oggi (max 30 chiamate H2H/giorno, cache, zero chiamate extra) + TOTALE BASKET report fine primo tempo filtro 8 punti su/giu una volta per partita (max 500 chiamate live/giorno, budget 7500) + TOTALE PALLAMANO fine primo tempo, oscillazione 7+ gol su/giu (max 40 chiamate live/giorno) + TOTALE VOLLEY fine secondo set, oscillazione 15+ punti su/giu, handicap non conta (max 40 chiamate live/giorno, quote live API non garantite) + LIVE 24H + BANCA BETFAIR (solo avvisi, il bot non punta) OK",cid)
+      tg("STATUS V73 - ROSSO prima del 60' qualsiasi partita live + BASKET/VOLLEY/HOCKEY/PALLAMANO (pre-match, handicap forte, avviso 20 min prima, 24H) + BASKET pre-match handicap -10 in su ordinato per orario con Q1 e totale finale ultimi 5 testa a testa + medie + differenza col totale di oggi (max 30 chiamate H2H/giorno, cache, zero chiamate extra) + TOTALE BASKET controllo ogni 2 min Q2/HT/Q3, avviso 8+ punti da fine primo tempo una volta per direzione (max 2500 chiamate live/giorno, budget 7500) + TOTALE PALLAMANO fine primo tempo, oscillazione 7+ gol su/giu (max 40 chiamate live/giorno) + TOTALE VOLLEY fine secondo set, oscillazione 15+ punti su/giu, handicap non conta (max 40 chiamate live/giorno, quote live API non garantite) + LIVE 24H + BANCA BETFAIR (solo avvisi, il bot non punta) OK",cid)
       continue
      if "banca" in low or "betfair" in low:
       run_banca(cid)
