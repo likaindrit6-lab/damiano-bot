@@ -432,7 +432,7 @@ def _s_odds_by_date(cfg,today):
 # Cache per coppia per giorno, tetto duro 30 chiamate H2H/giorno. Se i
 # dati non arrivano dalle API si scrive non disponibili, mai inventare.
 BASKET_H2H_MAX_CALLS=30
-_basket_h2h={"date":"","pairs":{},"calls":0}
+_basket_h2h_state={"date":"","pairs":{},"calls":0}
 def _q1_side(scores,side):
     d=(scores or {}).get(side,{}) or {}
     if not isinstance(d,dict):
@@ -488,19 +488,19 @@ def _basket_h2h(home_id,away_id,exclude_id=None):
     if not home_id or not away_id:
         return empty
     today=datetime.now(ROME).strftime("%Y-%m-%d")
-    if _basket_h2h["date"]!=today:
-        _basket_h2h.update({"date":today,"pairs":{},"calls":0})
+    if _basket_h2h_state["date"]!=today:
+        _basket_h2h_state.update({"date":today,"pairs":{},"calls":0})
     key=tuple(sorted((str(home_id),str(away_id))))
-    if key in _basket_h2h["pairs"]:
-        return _basket_h2h["pairs"][key]
-    if _basket_h2h["calls"]>=BASKET_H2H_MAX_CALLS:
+    if key in _basket_h2h_state["pairs"]:
+        return _basket_h2h_state["pairs"][key]
+    if _basket_h2h_state["calls"]>=BASKET_H2H_MAX_CALLS:
         return empty
     cfg=SPORTS["basket"]
     totals=empty
     for path in (f"/games/h2h?h2h={home_id}-{away_id}&timezone=Europe/Rome",f"/games?h2h={home_id}-{away_id}&timezone=Europe/Rome"):
-        if _basket_h2h["calls"]>=BASKET_H2H_MAX_CALLS:
+        if _basket_h2h_state["calls"]>=BASKET_H2H_MAX_CALLS:
             break
-        _basket_h2h["calls"]+=1
+        _basket_h2h_state["calls"]+=1
         data=api_sport(cfg,path)
         if data=="LIMIT":
             break
@@ -511,7 +511,7 @@ def _basket_h2h(home_id,away_id,exclude_id=None):
             # Risposta con partite ma senza quarti/finali: inutile riprovare.
             break
         time.sleep(0.15)
-    _basket_h2h["pairs"][key]=totals
+    _basket_h2h_state["pairs"][key]=totals
     return totals
 def scan_sport(sport,force=False):
     # Ritorna (candidate, stats) oppure ("LIMIT", stats) / ("NOKEY", stats).
@@ -616,7 +616,7 @@ def scan_sport(sport,force=False):
                 c["q1_avg"]=(sum(q1)/len(q1)) if q1 else None
                 c["final_h2h"]=fin
                 c["final_avg"]=(sum(fin)/len(fin)) if fin else None
-            stats["h2h_calls"]=_basket_h2h["calls"]
+            stats["h2h_calls"]=_basket_h2h_state["calls"]
         cache["ts"]=time.time()
         cache["date"]=today_str
         cache["cand"]=cand
