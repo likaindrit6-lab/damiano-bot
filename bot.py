@@ -2,6 +2,7 @@ import os,time,requests,threading,json,fcntl,re
 from flask import Flask
 from datetime import datetime,timezone,timedelta
 from zoneinfo import ZoneInfo
+from concurrent.futures import ThreadPoolExecutor
 BOT=os.getenv("BOT_TOKEN")
 CHAT=os.getenv("CHAT_ID")
 KEY=os.getenv("API_FOOTBALL_KEY")
@@ -301,14 +302,16 @@ SPORTS={
  "pallamano":{"label":"PALLAMANO","emoji":"🤾","base":"https://v1.handball.api-sports.io","env":"API_HANDBALL_KEY","soglia":-5.5,"soglia_txt":"handicap -5.5 in su","total_min":25},
 }
 SPORT_MAX_ODDS=90
+SPORT_WORKERS=8  # quote/H2H in parallelo: stessa quantita chiamate, niente attesa in fila
 _sport_cache={k:{"ts":0,"date":"","limit_date":"","cand":[],"stats":{}} for k in SPORTS}
 _sport_alerted=set()
-_sport_lock=threading.Lock()
+# Lock per sport: una scansione volley lenta non blocca piu basket (prima un lock unico per tutti).
+_sport_locks={k:threading.Lock() for k in SPORTS}
 def _sport_key(cfg):
     return os.getenv(cfg["env"]) or KEY
 def api_sport(cfg,path):
     try:
-        r=requests.get(cfg["base"]+path,headers={"x-apisports-key":_sport_key(cfg)},timeout=30)
+        r=requests.get(cfg["base"]+path,headers={"x-apisports-key":_sport_key(cfg)},timeout=10)
         if r.status_code==429:
             return "LIMIT"
         return r.json().get("response",[])
@@ -433,6 +436,7 @@ def _s_odds_by_date(cfg,today):
 # dati non arrivano dalle API si scrive non disponibili, mai inventare.
 BASKET_H2H_MAX_CALLS=30
 _basket_h2h_state={"date":"","pairs":{},"calls":0}
+_basket_h2h_lock=threading.Lock()
 def _q1_side(scores,side):
     d=(scores or {}).get(side,{}) or {}
     if not isinstance(d,dict):
@@ -488,19 +492,20 @@ def _basket_h2h(home_id,away_id,exclude_id=None):
     if not home_id or not away_id:
         return empty
     today=datetime.now(ROME).strftime("%Y-%m-%d")
-    if _basket_h2h_state["date"]!=today:
-        _basket_h2h_state.update({"date":today,"pairs":{},"calls":0})
     key=tuple(sorted((str(home_id),str(away_id))))
-    if key in _basket_h2h_state["pairs"]:
-        return _basket_h2h_state["pairs"][key]
-    if _basket_h2h_state["calls"]>=BASKET_H2H_MAX_CALLS:
-        return empty
+    with _basket_h2h_lock:
+        if _basket_h2h_state["date"]!=today:
+            _basket_h2h_state.update({"date":today,"pairs":{},"calls":0})
+        if key in _basket_h2h_state["pairs"]:
+            return _basket_h2h_state["pairs"][key]
     cfg=SPORTS["basket"]
     totals=empty
     for path in (f"/games/h2h?h2h={home_id}-{away_id}&timezone=Europe/Rome",f"/games?h2h={home_id}-{away_id}&timezone=Europe/Rome"):
-        if _basket_h2h_state["calls"]>=BASKET_H2H_MAX_CALLS:
-            break
-        _basket_h2h_state["calls"]+=1
+        # Prenota la chiamata in modo atomico: tetto 30 rispettato anche in parallelo.
+        with _basket_h2h_lock:
+            if _basket_h2h_state["calls"]>=BASKET_H2H_MAX_CALLS:
+                break
+            _basket_h2h_state["calls"]+=1
         data=api_sport(cfg,path)
         if data=="LIMIT":
             break
@@ -508,16 +513,15 @@ def _basket_h2h(home_id,away_id,exclude_id=None):
         if totals["q1"] or totals["final"]:
             break
         if isinstance(data,list) and data:
-            # Risposta con partite ma senza quarti/finali: inutile riprovare.
             break
-        time.sleep(0.15)
-    _basket_h2h_state["pairs"][key]=totals
+    with _basket_h2h_lock:
+        _basket_h2h_state["pairs"][key]=totals
     return totals
-def scan_sport(sport,force=False):
+def scan_sport(sport,force=False,progress=None):
     # Ritorna (candidate, stats) oppure ("LIMIT", stats) / ("NOKEY", stats).
     cfg=SPORTS[sport]
     cache=_sport_cache[sport]
-    with _sport_lock:
+    with _sport_locks[sport]:
         today_str=datetime.now(ROME).strftime("%Y-%m-%d")
         if not force and cache["date"]==today_str and cache["ts"]:
             return cache["cand"],cache["stats"]
@@ -547,10 +551,25 @@ def scan_sport(sport,force=False):
                 upcoming.append((start,g))
         upcoming.sort(key=lambda x:x[0])
         stats={"today":total_today,"upcoming":len(upcoming),"checked":0,"with_handicap":0,"no_handicap":0,"passed":0,"skipped_cap":0,"odds_calls":0,"updated":now_dt.strftime("%H:%M")}
+        if progress:
+            progress(f"⏳ {cfg['label']}: {len(upcoming)} partite da controllare, cerco favorita {cfg['soglia_txt']}...")
         by_date=_s_odds_by_date(cfg,today)
         if by_date=="LIMIT":
             cache["limit_date"]=today_str; cache["stats"]=stats
             return "LIMIT",stats
+        prefetched={}
+        if not by_date:
+            eligible=[g for _,g in upcoming if g.get("id") is not None]
+            jobs=eligible[:SPORT_MAX_ODDS]
+            stats["skipped_cap"]=max(0,len(eligible)-len(jobs))
+            stats["odds_calls"]=len(jobs)
+            if jobs:
+                with ThreadPoolExecutor(max_workers=SPORT_WORKERS) as ex:
+                    results=list(ex.map(lambda gg: api_sport(cfg,f"/odds?game={gg.get('id')}"),jobs))
+                if any(r=="LIMIT" for r in results):
+                    cache["limit_date"]=today_str; cache["stats"]=stats
+                    return "LIMIT",stats
+                prefetched={gg.get("id"):r for gg,r in zip(jobs,results)}
         cand=[]
         for start,g in upcoming:
             gid=g.get("id")
@@ -566,15 +585,9 @@ def scan_sport(sport,force=False):
                 stats["no_handicap"]+=1
                 continue
             else:
-                if stats["checked"]>=SPORT_MAX_ODDS:
-                    stats["skipped_cap"]+=1
+                if gid not in prefetched:
                     continue
-                stats["odds_calls"]+=1
-                odds=api_sport(cfg,f"/odds?game={gid}")
-                if odds=="LIMIT":
-                    cache["limit_date"]=today_str; cache["stats"]=stats
-                    return "LIMIT",stats
-                time.sleep(0.15)
+                odds=prefetched[gid]
             stats["checked"]+=1
             parsed=_s_parse_odds(odds,home,away,cfg,sport)
             if sport=="basket":
@@ -608,8 +621,14 @@ def scan_sport(sport,force=False):
             cand.append({"sport":sport,"id":gid,"start":start,"country":co.get("name","?"),"league":lg.get("name","?"),"home":home,"away":away,"home_id":(tm.get("home",{}) or {}).get("id"),"away_id":(tm.get("away",{}) or {}).get("id"),"fav":fav,"handicap":parsed["handicap"],"hcap_txt":parsed["hcap_txt"],"total":(parsed["total"] if parsed["total"] is not None else (_bt_total if sport=="basket" else None)),"q1_h2h":[],"q1_avg":None,"final_h2h":[],"final_avg":None})
         cand.sort(key=lambda c:c["start"])
         if sport=="basket":
-            for c in cand:
-                h2h=_basket_h2h(c.get("home_id"),c.get("away_id"),c.get("id"))
+            if progress:
+                progress(f"⏳ BASKET METODO: {len(cand)} partite handicap -10 in su, carico ultimi 5 testa a testa...")
+            if cand:
+                with ThreadPoolExecutor(max_workers=SPORT_WORKERS) as ex:
+                    h2h_list=list(ex.map(lambda c: _basket_h2h(c.get("home_id"),c.get("away_id"),c.get("id")),cand))
+            else:
+                h2h_list=[]
+            for c,h2h in zip(cand,h2h_list):
                 q1=h2h.get("q1") or []
                 fin=h2h.get("final") or []
                 c["q1_h2h"]=q1
@@ -1392,11 +1411,25 @@ def fmt_sport(c):
         else:
             out+=chr(10)+"👉 Over gol: totale non nelle API, in schedina guarda l'Over totale gol a linea bassa a quota circa 1.20"
     return out
+def _tg_chunks(blocks,cid=None,keys=False,limit=3500):
+    # Telegram tronca/rifiuta messaggi lunghissimi: lista a pezzi.
+    chunks=[]; cur=""
+    for b in blocks:
+        if cur and len(cur)+2+len(b)>limit:
+            chunks.append(cur); cur=b
+        else:
+            cur=(cur+chr(10)+chr(10)+b) if cur else b
+    if cur:
+        chunks.append(cur)
+    for i,ch in enumerate(chunks,1):
+        prefix=f"[{i}/{len(chunks)}] "+chr(10) if len(chunks)>1 else ""
+        tg(prefix+ch,cid,keys)
+    return len(chunks)
 def run_sport(sport,cid=None):
     cfg=SPORTS[sport]
     try:
         tg(f"{cfg['label']} - Partite di oggi con favorita {cfg['soglia_txt']}...",cid,True)
-        cand,stats=scan_sport(sport)
+        cand,stats=scan_sport(sport,progress=lambda m: tg(m,cid,True))
         if cand=="NOKEY":
             tg(f"{cfg['label']}: manca la chiave {cfg['env']} nelle variabili del bot.",cid,True)
             return
@@ -1405,12 +1438,15 @@ def run_sport(sport,cid=None):
             return
         if not cand:
             out=f"0 partite {cfg['label'].lower()} oggi con {cfg['soglia_txt']}."
-        else:
-            out=f"{cfg['emoji']} {cfg['label']} - {len(cand)} partite di oggi, {cfg['soglia_txt']}, in ordine di orario"+chr(10)+chr(10)
-            out+=(chr(10)+chr(10)).join(fmt_sport(c) for c in cand)
+            if stats.get("no_handicap"):
+                out+=chr(10)+chr(10)+f"({stats['no_handicap']} partite di oggi senza quote handicap nelle API: limite dell'API, non del filtro.)"
+            tg(out,cid,True)
+            return
+        header=f"{cfg['emoji']} {cfg['label']} - {len(cand)} partite di oggi, {cfg['soglia_txt']}, in ordine di orario"
+        blocks=[header]+[fmt_sport(c) for c in cand]
         if stats.get("no_handicap"):
-            out+=chr(10)+chr(10)+f"({stats['no_handicap']} partite di oggi senza quote handicap nelle API: limite dell'API, non del filtro.)"
-        tg(out,cid,True)
+            blocks.append(f"({stats['no_handicap']} partite di oggi senza quote handicap nelle API: limite dell'API, non del filtro.)")
+        _tg_chunks(blocks,cid,True)
     except Exception as e:
         tg(f"Errore {cfg['label']}: {e}",cid,True)
 def sport_alert_loop():
@@ -1636,16 +1672,16 @@ def poll():
       run_basket_total(cid)
       continue
      if "basket" in low:
-      run_sport("basket",cid)
+      threading.Thread(target=run_sport,args=("basket",cid),daemon=True).start()
       continue
      if "volley" in low or "pallavolo" in low:
-      run_sport("volley",cid)
+      threading.Thread(target=run_sport,args=("volley",cid),daemon=True).start()
       continue
      if "hockey" in low:
-      run_sport("hockey",cid)
+      threading.Thread(target=run_sport,args=("hockey",cid),daemon=True).start()
       continue
      if "pallamano" in low or "handball" in low:
-      run_sport("pallamano",cid)
+      threading.Thread(target=run_sport,args=("pallamano",cid),daemon=True).start()
       continue
   except:
    pass
