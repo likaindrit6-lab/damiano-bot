@@ -69,7 +69,7 @@ TAST_C={"remove_keyboard":True}
 app=Flask(__name__)
 @app.route("/")
 def home():
- return "BOT V73 BASKET 7500 - H2H Q1 + TOTALE FINE PRIMO TEMPO 8 PUNTI",200
+ return "BOT V75 BASKET 7500 - H2H Q1 + TOTALE FINE PRIMO TEMPO 8 PUNTI",200
 def tg(m,cid=None,keys=False,chiudi=False):
  try:
   cid=cid or CHAT
@@ -684,21 +684,26 @@ def scan_sport(sport,force=False,progress=None):
 # LIMITE ONESTO: le quote totale LIVE aggiornate possono non arrivare
 # dalle API. Il bot ricontrolla in modo difensivo (odds?date= in una
 # chiamata, fallback odds?game= per max 2 partite a giro) con tetto
-# duro di 500 chiamate live al giorno, dentro i 7500 token basket.
+# duro di 2500 chiamate live al giorno, dentro i 7500 token basket.
+# V75 (27/12, oscillazioni mai arrivate): le quote si chiedono UNA
+# volta a fine primo tempo (e una in Q4), non ogni 2 minuti per
+# ogni partita live: prima con 20 partite live erano ~600
+# chiamate/ora e il tetto finiva in poche ore, poi silenzio.
+# La proiezione da punteggio non costa chiamate: solo games live.
 # Se le quote live non arrivano: proiezione da punteggio primo
 # tempo x2 (dettatura 26/12, Bundesliga 120 punti HT vs 185.5),
 # etichettata come proiezione, quota vera in schedina.
 BASKET_TOTAL_SHIFT=8.0  # dettatura 26/12: 8 punti (non 10)
 BASKET_TOTAL_LIVE_MAX_CALLS=2500  # budget basket 7500 token/giorno: scansione ~124 + live
 BASKET_TOTAL_CHECK_SEC=120
-_basket_total={"date":"","baseline":{},"live":{},"alerted":set(),"q3_seen":set(),"calls":0,"last_check":0,"live_seen":False,"last_note":""}
+_basket_total={"date":"","baseline":{},"live":{},"alerted":set(),"q3_seen":set(),"odds_checked":set(),"calls":0,"last_check":0,"live_seen":False,"last_note":"","cap_warned":False}
 _basket_total_lock=threading.Lock()
 def _bt_today():
     return datetime.now(ROME).strftime("%Y-%m-%d")
 def _bt_reset():
     today=_bt_today()
     if _basket_total["date"]!=today:
-        _basket_total.update({"date":today,"baseline":{},"live":{},"alerted":set(),"q3_seen":set(),"calls":0,"last_check":0,"live_seen":False,"last_note":""})
+        _basket_total.update({"date":today,"baseline":{},"live":{},"alerted":set(),"q3_seen":set(),"odds_checked":set(),"calls":0,"last_check":0,"live_seen":False,"last_note":"","cap_warned":False})
     return today
 def _bt_extract_total(data):
     # Totale principale dai mercati Over/Under partita (no quarto/meta'/team):
@@ -838,7 +843,15 @@ def _bt_check_live():
     with _basket_total_lock:
         if _basket_total["calls"]>=BASKET_TOTAL_LIVE_MAX_CALLS:
             _basket_total["last_note"]=f"tetto {BASKET_TOTAL_LIVE_MAX_CALLS} chiamate live/giorno raggiunto"
-            return 0
+            warn=not _basket_total["cap_warned"]
+            _basket_total["cap_warned"]=True
+        else:
+            warn=False
+    if _basket_total["calls"]>=BASKET_TOTAL_LIVE_MAX_CALLS:
+        if warn:
+            tg("⚠️ TOTALE BASKET: tetto chiamate live di oggi raggiunto, gli avvisi oscillazione si fermano fino a domani. Non e' un giorno tranquillo: e' il bot senza chiamate.")
+        return 0
+    with _basket_total_lock:
         _basket_total["calls"]+=1
         _basket_total["last_check"]=time.time()
     live_games=api_sport(cfg,"/games?live=all")
@@ -863,13 +876,26 @@ def _bt_check_live():
         with _basket_total_lock:
             _basket_total["last_note"]=f"nessuna partita registrata in Q2/HT/Q3/Q4 adesso ({live_no_baseline} live senza linea iniziale registrata)"
         return 0
-    # Prenota chiamate quote per TUTTE le partite in finestra, parallele.
-    gids=sorted(info_by_id,key=lambda gid:in_window[gid]["start"])
+    # Quote UNA volta per partita a fine primo tempo (HT/Q3) e una
+    # in Q4: la proiezione da punteggio gira gratis ogni giro.
+    with _basket_total_lock:
+        gids=[]
+        for gid in sorted(info_by_id,key=lambda g:in_window[g]["start"]):
+            st=info_by_id[gid].get("status")
+            if st not in ("HT","Q3","Q4"):
+                continue
+            phase="Q4" if st=="Q4" else "HT"
+            if (gid,phase) in _basket_total["odds_checked"]:
+                continue
+            _basket_total["odds_checked"].add((gid,phase))
+            gids.append(gid)
     with _basket_total_lock:
         room=max(0,BASKET_TOTAL_LIVE_MAX_CALLS-_basket_total["calls"])
         gids=gids[:room]
         _basket_total["calls"]+=len(gids)
     if not gids:
+        with _basket_total_lock:
+            _basket_total["last_note"]=f"ultimo giro {now_dt.strftime('%H:%M:%S')}: {len(info_by_id)} partite registrate live, nessuna nuova a fine primo tempo da controllare ({live_no_baseline} live senza linea iniziale)"
         return 0
     with ThreadPoolExecutor(max_workers=8) as ex:
         odds_list=list(ex.map(lambda gid: api_sport(cfg,f"/odds?game={gid}"),gids))
@@ -1779,7 +1805,7 @@ def poll():
       tg("BOT V56 SLIM ATTIVO - ZERO FILTRI - TUTTO IL MONDO 24H",cid,True)
       continue
      if "status" in low:
-      tg("STATUS V74 - BASKET linea principale (bet365 se presente nelle API, quota vicina 1.90, fonte nel segnale; niente handicap alternativo piu forte) + ROSSO prima del 60' qualsiasi partita live + BASKET/VOLLEY/HOCKEY/PALLAMANO (pre-match, handicap forte, avviso 20 min prima, 24H) + BASKET pre-match handicap -10 in su ordinato per orario con Q1 e totale finale ultimi 5 testa a testa + medie + differenza col totale di oggi (max 30 chiamate H2H/giorno, cache, zero chiamate extra) + TOTALE BASKET controllo ogni 2 min Q2/HT/Q3, avviso 8+ punti da fine primo tempo una volta per direzione (max 2500 chiamate live/giorno, budget 7500) + TOTALE PALLAMANO fine primo tempo, oscillazione 7+ gol su/giu (max 40 chiamate live/giorno) + TOTALE VOLLEY fine secondo set, oscillazione 15+ punti su/giu, handicap non conta (max 40 chiamate live/giorno, quote live API non garantite) + LIVE 24H + BANCA BETFAIR (solo avvisi, il bot non punta) OK",cid)
+      tg("STATUS V75 - BASKET linea principale (bet365 se presente nelle API, quota vicina 1.90, fonte nel segnale; niente handicap alternativo piu forte) + ROSSO prima del 60' qualsiasi partita live + BASKET/VOLLEY/HOCKEY/PALLAMANO (pre-match, handicap forte, avviso 20 min prima, 24H) + BASKET pre-match handicap -10 in su ordinato per orario con Q1 e totale finale ultimi 5 testa a testa + medie + differenza col totale di oggi (max 30 chiamate H2H/giorno, cache, zero chiamate extra) + TOTALE BASKET controllo ogni 2 min, quote chieste una volta a fine primo tempo e una in Q4 (niente spreco token), avviso 8+ punti una volta per direzione, se il tetto chiamate finisce il bot lo dice (max 2500 chiamate live/giorno, budget 7500) + TOTALE PALLAMANO fine primo tempo, oscillazione 7+ gol su/giu (max 40 chiamate live/giorno) + TOTALE VOLLEY fine secondo set, oscillazione 15+ punti su/giu, handicap non conta (max 40 chiamate live/giorno, quote live API non garantite) + LIVE 24H + BANCA BETFAIR (solo avvisi, il bot non punta) OK",cid)
       continue
      if "banca" in low or "betfair" in low:
       run_banca(cid)
