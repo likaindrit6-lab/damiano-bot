@@ -325,26 +325,41 @@ def _s_num(s):
         return float(m[-1])
     except Exception:
         return None
+def _s_book_name(book):
+    return str(book.get("name") or book.get("bookmaker") or "").strip()
+def _s_is_bet365(name):
+    n=name.lower().replace(" ","").replace("-","")
+    return "bet365" in n
+def _s_odd(v):
+    try:
+        return float(v.get("odd"))
+    except Exception:
+        return None
 def _s_parse_odds(data,home,away,cfg,sport):
-    # Handicap favorito piu' forte trovato (qualsiasi valore, poi si
-    # confronta con la soglia dello sport), lato e totale se presente
-    # nella stessa risposta. Parsing largo e difensivo, mai inventare.
-    out={"handicap":None,"fav_side":None,"hcap_txt":None,"total":None,"has_odds":False,"passed":False}
+    # BASKET (detto da Damiano 27/12/2026, segnale Corea -10.5 API contro
+    # -4.5 bet365): NON prendere l'handicap piu' forte tra tutti i
+    # bookmaker, perche' quello e' spesso una linea alternativa.
+    # Se nelle API c'e' bet365 si usano solo le sue linee; in ogni caso
+    # la linea principale e' quella con quota piu' vicina a 1.90.
+    # Il segnale dice sempre da quale bookmaker viene la linea.
+    # Altri sport: comportamento V73 invariato.
+    out={"handicap":None,"fav_side":None,"hcap_txt":None,"total":None,"has_odds":False,"passed":False,"source":None}
     if not data or data=="LIMIT" or not isinstance(data,list):
         return out
     hn=str(home).lower() if len(str(home))>3 else ""; an=str(away).lower() if len(str(away))>3 else ""
-    best=None  # (passa, forza, valore, lato, testo)
+    best=None
+    hcap_cands=[]; total_cands=[]
     for item in data:
         if not isinstance(item,dict):
             continue
         for book in item.get("bookmakers",[]) or []:
             if not isinstance(book,dict):
                 continue
+            book_name=_s_book_name(book)
             for bet in book.get("bets",[]) or []:
                 if not isinstance(bet,dict):
                     continue
                 name=str(bet.get("name","")).lower()
-                # Mercati parziali da escludere (quarto/tempo/periodo/primo set)
                 is_partial=any(k in name for k in ("1st quarter","first quarter","1 quarter","quarter 1","1st qtr","q1","half","1st period","first period","period 1","1st set","first set","set 1"))
                 is_set_hcap=(sport=="volley" and "set" in name and "handicap" in name and not is_partial)
                 is_handicap=any(k in name for k in ("handicap","spread","point spread","asian handicap")) and not is_partial
@@ -353,9 +368,7 @@ def _s_parse_odds(data,home,away,cfg,sport):
                     if not isinstance(v,dict):
                         continue
                     out["has_odds"]=True
-                    val=str(v.get("value",""))
-                    low=val.lower()
-                    num=_s_num(val)
+                    val=str(v.get("value","")); low=val.lower(); num=_s_num(val)
                     if num is None:
                         continue
                     if is_handicap:
@@ -372,25 +385,45 @@ def _s_parse_odds(data,home,away,cfg,sport):
                             side="home"
                         elif low.strip().startswith("2"):
                             side="away"
-                        # Teniamo solo il lato negativo (la favorita).
                         if side and num<0:
                             if is_set_hcap:
-                                soglia=cfg.get("soglia_set",-1.5)
-                                txt=f"handicap set {num:.1f}"
+                                soglia=cfg.get("soglia_set",-1.5); txt=f"handicap set {num:.1f}"
                             else:
-                                soglia=cfg["soglia"]
-                                txt=f"handicap {num:.1f}"
-                            passa=num<=soglia
-                            forza=abs(num)/abs(soglia)
+                                soglia=cfg["soglia"]; txt=f"handicap {num:.1f}"
+                            passa=num<=soglia; forza=abs(num)/abs(soglia)
                             cand=(passa,forza,num,side,txt)
                             if best is None or (cand[0],cand[1])>(best[0],best[1]):
                                 best=cand
+                            if sport=="basket":
+                                hcap_cands.append({"num":num,"side":side,"txt":txt,"odd":_s_odd(v),"book":book_name,"passa":passa})
                     elif is_total and "team" not in name and "set" not in name:
-                        if "over" in low and out["total"] is None and num>cfg["total_min"]:
-                            out["total"]=num
-    if best:
+                        if "over" in low and num>cfg["total_min"]:
+                            if out["total"] is None:
+                                out["total"]=num
+                            if sport=="basket":
+                                total_cands.append({"num":num,"odd":_s_odd(v),"book":book_name})
+    if sport=="basket" and hcap_cands:
+        pool=[c for c in hcap_cands if _s_is_bet365(c["book"])] or hcap_cands
+        with_odd=[c for c in pool if c["odd"] and 1.30<c["odd"]<2.80]
+        if with_odd:
+            main=min(with_odd,key=lambda c:(abs(c["odd"]-1.90),abs(c["num"])))
+        else:
+            # Senza quote non si puo' distinguere principale da alternativa:
+            # si tiene la piu' debole (la principale e' la piu' vicina allo zero
+            # tra le alternative forti) e la fonte resta dichiarata.
+            main=max(pool,key=lambda c:c["num"])
+        out["handicap"]=main["num"]; out["fav_side"]=main["side"]; out["hcap_txt"]=main["txt"]
+        out["passed"]=main["num"]<=cfg["soglia"]
+        out["source"]=main["book"] or "bookmaker non nominato API"
+        if total_cands:
+            tpool=[c for c in total_cands if _s_is_bet365(c["book"])] or total_cands
+            twith=[c for c in tpool if c["odd"] and 1.30<c["odd"]<2.80]
+            if twith:
+                out["total"]=min(twith,key=lambda c:(abs(c["odd"]-1.90),c["num"]))["num"]
+    elif best:
         out["passed"],_,out["handicap"],out["fav_side"],out["hcap_txt"]=best
     return out
+
 def _s_game_start(g):
     try:
         d=str(g.get("date","")).replace("Z","+00:00")
@@ -591,7 +624,7 @@ def scan_sport(sport,force=False,progress=None):
             stats["checked"]+=1
             parsed=_s_parse_odds(odds,home,away,cfg,sport)
             if sport=="basket":
-                _bt_total=_bt_extract_total(odds)
+                _bt_total=parsed.get("total") if parsed.get("total") is not None else _bt_extract_total(odds)
                 if _bt_total is not None:
                     _lg=g.get("league",{}) or {}
                     _co=g.get("country",{}) or {}
@@ -618,7 +651,7 @@ def scan_sport(sport,force=False,progress=None):
             lg=g.get("league",{}) or {}
             co=g.get("country",{}) or {}
             fav=home if parsed["fav_side"]=="home" else away
-            cand.append({"sport":sport,"id":gid,"start":start,"country":co.get("name","?"),"league":lg.get("name","?"),"home":home,"away":away,"home_id":(tm.get("home",{}) or {}).get("id"),"away_id":(tm.get("away",{}) or {}).get("id"),"fav":fav,"handicap":parsed["handicap"],"hcap_txt":parsed["hcap_txt"],"total":(parsed["total"] if parsed["total"] is not None else (_bt_total if sport=="basket" else None)),"q1_h2h":[],"q1_avg":None,"final_h2h":[],"final_avg":None})
+            cand.append({"sport":sport,"id":gid,"start":start,"country":co.get("name","?"),"league":lg.get("name","?"),"home":home,"away":away,"home_id":(tm.get("home",{}) or {}).get("id"),"away_id":(tm.get("away",{}) or {}).get("id"),"fav":fav,"handicap":parsed["handicap"],"hcap_txt":parsed["hcap_txt"],"total":(parsed["total"] if parsed["total"] is not None else (_bt_total if sport=="basket" else None)),"source":parsed.get("source"),"q1_h2h":[],"q1_avg":None,"final_h2h":[],"final_avg":None})
         cand.sort(key=lambda c:c["start"])
         if sport=="basket":
             if progress:
@@ -698,9 +731,12 @@ def _bt_extract_total(data):
                                 odd=float(v.get("odd"))
                             except Exception:
                                 odd=None
-                            vals.append((num,odd))
+                            vals.append((num,odd,_s_book_name(book)))
     if not vals:
         return None
+    b365=[x for x in vals if _s_is_bet365(x[2])]
+    if b365:
+        vals=b365
     with_odd=[x for x in vals if x[1] and 1.01<x[1]<3.0]
     if with_odd:
         # Linea principale: quota Over piu' vicina a 1.90 (le alternative
@@ -1462,6 +1498,8 @@ def fmt_sport(c):
     cfg=SPORTS[c["sport"]]
     ora=c["start"].strftime("%H:%M")
     tot=f" | Totale {c['total']:.1f}" if c["total"] is not None else ""
+    if c["sport"]=="basket" and c.get("source"):
+        tot+=f" | Fonte {c['source']}"
     out=(f"{cfg['emoji']} [{c['country']} - {c['league']}] {c['home']} vs {c['away']} - {ora}"+chr(10)+
             f"Favorita {c['fav']} {c['hcap_txt']}{tot}")
     if c["sport"]=="basket":
@@ -1741,7 +1779,7 @@ def poll():
       tg("BOT V56 SLIM ATTIVO - ZERO FILTRI - TUTTO IL MONDO 24H",cid,True)
       continue
      if "status" in low:
-      tg("STATUS V73 - ROSSO prima del 60' qualsiasi partita live + BASKET/VOLLEY/HOCKEY/PALLAMANO (pre-match, handicap forte, avviso 20 min prima, 24H) + BASKET pre-match handicap -10 in su ordinato per orario con Q1 e totale finale ultimi 5 testa a testa + medie + differenza col totale di oggi (max 30 chiamate H2H/giorno, cache, zero chiamate extra) + TOTALE BASKET controllo ogni 2 min Q2/HT/Q3, avviso 8+ punti da fine primo tempo una volta per direzione (max 2500 chiamate live/giorno, budget 7500) + TOTALE PALLAMANO fine primo tempo, oscillazione 7+ gol su/giu (max 40 chiamate live/giorno) + TOTALE VOLLEY fine secondo set, oscillazione 15+ punti su/giu, handicap non conta (max 40 chiamate live/giorno, quote live API non garantite) + LIVE 24H + BANCA BETFAIR (solo avvisi, il bot non punta) OK",cid)
+      tg("STATUS V74 - BASKET linea principale (bet365 se presente nelle API, quota vicina 1.90, fonte nel segnale; niente handicap alternativo piu forte) + ROSSO prima del 60' qualsiasi partita live + BASKET/VOLLEY/HOCKEY/PALLAMANO (pre-match, handicap forte, avviso 20 min prima, 24H) + BASKET pre-match handicap -10 in su ordinato per orario con Q1 e totale finale ultimi 5 testa a testa + medie + differenza col totale di oggi (max 30 chiamate H2H/giorno, cache, zero chiamate extra) + TOTALE BASKET controllo ogni 2 min Q2/HT/Q3, avviso 8+ punti da fine primo tempo una volta per direzione (max 2500 chiamate live/giorno, budget 7500) + TOTALE PALLAMANO fine primo tempo, oscillazione 7+ gol su/giu (max 40 chiamate live/giorno) + TOTALE VOLLEY fine secondo set, oscillazione 15+ punti su/giu, handicap non conta (max 40 chiamate live/giorno, quote live API non garantite) + LIVE 24H + BANCA BETFAIR (solo avvisi, il bot non punta) OK",cid)
       continue
      if "banca" in low or "betfair" in low:
       run_banca(cid)
