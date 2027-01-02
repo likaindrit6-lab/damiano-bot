@@ -14,6 +14,7 @@ seen=set()
 av_g={}
 av_s=set()
 av_s_first=set()
+av_tiri_totali=set()  # V77: totale tiri in porta gia avvisato, una volta a partita
 av_sfiga_score={}
 av_sfiga_sent=set()
 av_sts={}
@@ -69,7 +70,7 @@ TAST_C={"remove_keyboard":True}
 app=Flask(__name__)
 @app.route("/")
 def home():
- return "BOT V76 BASKET 7500 - FAVORITA CONTROLLATA COL VINCENTE + Q1 ZERO NON DISPONIBILE",200
+ return "BOT V77 - TOTALE 3 TIRI IN PORTA PRIMO TEMPO + V76 IDENTICA",200
 def tg(m,cid=None,keys=False,chiudi=False):
  try:
   cid=cid or CHAT
@@ -1781,6 +1782,14 @@ def live_loop():
      continue
     sot=sum(t[1] for t in stats)
     cor=sum(t[2] for t in stats)
+    # V77 dettatura Damiano 02/01/2027: solo primo tempo, appena il
+    # TOTALE partita raggiunge 3 tiri in porta avvisa una volta.
+    # Riusa stats gia' lette dal live calcio: zero chiamate extra.
+    if mm<=45 and sot>=3 and fid not in av_tiri_totali:
+     av_tiri_totali.add(fid)
+     dettaglio=" - ".join(f"{nome_t} {sot_t}" for nome_t,sot_t,cor_t,pos_t in stats)
+     linea=sot+2.5
+     tg(f"🎯 3 TIRI IN PORTA TOTALI {label}\nTotale tiri in porta: {sot} ({dettaglio})\nLinea da valutare: Over {str(linea).replace('.',',')} tiri in porta totali")
     if 30<=mm<=45:
      if (sot>=4 or cor>=6) and fid not in av_s_first:
       tg(f"🔥 PREPARATI {label} Tiri in porta:{sot} Corner:{cor}\n💱 Betfair Exchange: preparati a {_banca_risultato(gh,ga)} se continua a spingere - quota da vedere in Exchange")
@@ -1872,7 +1881,7 @@ def poll():
       tg("BOT V56 SLIM ATTIVO - ZERO FILTRI - TUTTO IL MONDO 24H",cid,True)
       continue
      if "status" in low:
-      tg("STATUS V76 - BASKET favorita controllata col mercato vincente nella stessa risposta quote (se etichetta handicap e vincente litigano vince il vincente, linea/fonte restano) + Q1 testa a testa 0-0 trattato non disponibile (NCAA due tempi) + linea principale (bet365 se presente nelle API, quota vicina 1.90, fonte nel segnale; niente handicap alternativo piu forte) + ROSSO prima del 60' qualsiasi partita live + BASKET/VOLLEY/HOCKEY/PALLAMANO (pre-match, handicap forte, avviso 20 min prima, 24H) + BASKET pre-match handicap -10 in su ordinato per orario con Q1 e totale finale ultimi 5 testa a testa + medie + differenza col totale di oggi (max 30 chiamate H2H/giorno, cache, zero chiamate extra) + TOTALE BASKET controllo ogni 2 min, quote chieste una volta a fine primo tempo e una in Q4 (niente spreco token), avviso 8+ punti una volta per direzione, se il tetto chiamate finisce il bot lo dice (max 2500 chiamate live/giorno, budget 7500) + TOTALE PALLAMANO fine primo tempo, oscillazione 7+ gol su/giu (max 40 chiamate live/giorno) + TOTALE VOLLEY fine secondo set, oscillazione 15+ punti su/giu, handicap non conta (max 40 chiamate live/giorno, quote live API non garantite) + LIVE 24H + BANCA BETFAIR (solo avvisi, il bot non punta) OK",cid)
+      tg("STATUS V77 - TOTALE 3 TIRI IN PORTA primo tempo appena raggiunti, una volta a partita, linea Over totale+2,5 da valutare (zero chiamate extra, resto V76 identico) + BASKET favorita controllata col mercato vincente nella stessa risposta quote (se etichetta handicap e vincente litigano vince il vincente, linea/fonte restano) + Q1 testa a testa 0-0 trattato non disponibile (NCAA due tempi) + linea principale (bet365 se presente nelle API, quota vicina 1.90, fonte nel segnale; niente handicap alternativo piu forte) + ROSSO prima del 60' qualsiasi partita live + BASKET/VOLLEY/HOCKEY/PALLAMANO (pre-match, handicap forte, avviso 20 min prima, 24H) + BASKET pre-match handicap -10 in su ordinato per orario con Q1 e totale finale ultimi 5 testa a testa + medie + differenza col totale di oggi (max 30 chiamate H2H/giorno, cache, zero chiamate extra) + TOTALE BASKET controllo ogni 2 min, quote chieste una volta a fine primo tempo e una in Q4 (niente spreco token), avviso 8+ punti una volta per direzione, se il tetto chiamate finisce il bot lo dice (max 2500 chiamate live/giorno, budget 7500) + TOTALE PALLAMANO fine primo tempo, oscillazione 7+ gol su/giu (max 40 chiamate live/giorno) + TOTALE VOLLEY fine secondo set, oscillazione 15+ punti su/giu, handicap non conta (max 40 chiamate live/giorno, quote live API non garantite) + LIVE 24H + BANCA BETFAIR (solo avvisi, il bot non punta) OK",cid)
       continue
      if "banca" in low or "betfair" in low:
       run_banca(cid)
